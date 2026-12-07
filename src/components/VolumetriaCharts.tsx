@@ -1077,7 +1077,7 @@ export function HourlyHeatmapCard({
       <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
         <div>
           <p className="text-[11px] font-semibold uppercase tracking-[0.06em] text-slate-500 dark:text-slate-400">
-            Padrão de aberturas · Data de abertura
+            Padrão de aberturas · Data de criação
           </p>
           <h3 className="mt-0.5 font-display text-base font-semibold text-slate-900 dark:text-slate-100">
             Mapa de calor por horário
@@ -1133,7 +1133,7 @@ export function HourlyHeatmapCard({
                     <button
                       key={key}
                       type="button"
-                      title={`${day} ${slot} (Data de Abertura): ${count.toLocaleString('pt-BR')} ocorrências`}
+                      title={`${day} ${slot} (Data de Criação): ${count.toLocaleString('pt-BR')} ocorrências`}
                       onClick={() => onSelectSlot(key)}
                       className={`h-10 rounded-md font-mono text-xs font-semibold tabular-nums transition-all hover:scale-[1.01] ${getCellStyle(
                         count,

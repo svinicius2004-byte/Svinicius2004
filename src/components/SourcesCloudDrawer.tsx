@@ -87,33 +87,30 @@ export function SourcesCloudDrawer({
             <div className="flex items-start gap-3">
               <Cloud
                 className={`mt-0.5 h-5 w-5 ${
-                  isAuthenticated ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600'
+                  isAuthenticated
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-blue-600 dark:text-blue-400'
                 }`}
               />
               <div>
                 <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
                   {isAuthenticated
-                    ? 'Sincronização em Nuvem Ativa'
-                    : 'Conecte sua conta Google para salvar alterações em nuvem'}
+                    ? 'Salvamento em Nuvem Sempre Ativado'
+                    : 'Salvamento em Nuvem Ativo (Compartilhado no Servidor)'}
                 </p>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                   {isAuthenticated
-                    ? 'Alterações nas planilhas de origem e edições manuais são persistidas automaticamente no Firestore.'
-                    : 'Os painéis funcionam normalmente com os arquivos locais; conecte para persistência e histórico compartilhado.'}
+                    ? 'Toda planilha enviada ou alteração salva é sincronizada automaticamente na nuvem e disponibilizada em qualquer dispositivo.'
+                    : 'A última base enviada já fica disponível para outros dispositivos. Conecte sua conta Google para sincronização permanente no Firestore.'}
                 </p>
               </div>
             </div>
 
             {isAuthenticated ? (
-              <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-200">
-                <input
-                  type="checkbox"
-                  checked={autoSync}
-                  onChange={(e) => onToggleAutoSync(e.target.checked)}
-                  className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-                />
-                Auto-atualizar quando arquivo mudar
-              </label>
+              <span className="inline-flex items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
+                <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                Sempre ativado
+              </span>
             ) : (
               <button
                 type="button"

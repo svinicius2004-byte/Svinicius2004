@@ -29,7 +29,10 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isSignedIn() && request.auth.token.email == 'svpgoes@gmail.com';
+      return isSignedIn() && (
+        request.auth.token.email == 'svpgoes@gmail.com' ||
+        request.auth.token.email == 'svinicius2004@gmail.com'
+      );
     }
 
     function isWorkspaceOwner(workspaceId) {

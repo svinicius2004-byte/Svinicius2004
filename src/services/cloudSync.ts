@@ -31,6 +31,13 @@ const MAX_BATCH_OPS = 80;
 const MAX_BATCH_BYTES = 3_000_000;
 const CHUNK_READ_BATCH_SIZE = 20;
 
+export const SHARED_WORKSPACE_ID = 'ws_vco_operacao_oficial';
+const OPERATOR_ADMIN_EMAILS = new Set(['svpgoes@gmail.com', 'svinicius2004@gmail.com']);
+
+export function isOperatorAdminEmail(email?: string | null): boolean {
+  return Boolean(email && OPERATOR_ADMIN_EMAILS.has(email.trim().toLowerCase()));
+}
+
 export function getBaseSourceHash(hash?: string | null): string {
   if (!hash) return '';
   const idx = hash.indexOf(':');
@@ -42,19 +49,37 @@ export function makeEditedSourceHash(baseOrCurrentHash?: string | null): string 
   return `${base}:edited:${Date.now()}`.slice(0, 128);
 }
 
-export function getWorkspaceIdForUser(uid: string): string {
+export function getWorkspaceIdForUser(uid: string, email?: string | null): string {
+  if (isOperatorAdminEmail(email)) {
+    return SHARED_WORKSPACE_ID;
+  }
+  return `ws_${uid.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+}
+
+export function getLegacyPersonalWorkspaceId(uid: string): string {
   return `ws_${uid.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
 }
 
 export async function ensureUserWorkspace(user: User): Promise<WorkspaceDoc & { id: string }> {
-  const workspaceId = getWorkspaceIdForUser(user.uid);
+  const workspaceId = getWorkspaceIdForUser(user.uid, user.email);
   const wsRef = doc(db, 'workspaces', workspaceId);
 
   try {
     const snap = await getDoc(wsRef);
     if (snap.exists()) {
       const data = snap.data() as WorkspaceDoc;
-      return { id: workspaceId, ...data };
+      if (data.autoSync === false) {
+        try {
+          await updateDoc(wsRef, {
+            name: data.name || 'Operação VIVO MT-MS / VCO',
+            autoSync: true,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (healErr) {
+          console.warn('Could not enforce autoSync=true on workspace:', healErr);
+        }
+      }
+      return { id: workspaceId, ...data, autoSync: true };
     }
 
     const newWs: WorkspaceDoc = {
@@ -71,7 +96,7 @@ export async function ensureUserWorkspace(user: User): Promise<WorkspaceDoc & { 
       id: workspaceId,
       ownerId: user.uid,
       name: newWs.name,
-      autoSync: newWs.autoSync,
+      autoSync: true,
       status: 'active',
     };
   } catch (error) {
@@ -82,13 +107,13 @@ export async function ensureUserWorkspace(user: User): Promise<WorkspaceDoc & { 
 export async function updateWorkspaceAutoSync(
   workspaceId: string,
   name: string,
-  autoSync: boolean
+  _autoSync: boolean
 ): Promise<void> {
   const path = `workspaces/${workspaceId}`;
   try {
     await updateDoc(doc(db, 'workspaces', workspaceId), {
       name: name.slice(0, 100) || 'Operação VIVO MT-MS / VCO',
-      autoSync,
+      autoSync: true,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -99,15 +124,18 @@ export async function updateWorkspaceAutoSync(
 export function subscribeWorkspaceCloudState(
   workspaceId: string,
   ownerId: string,
+  userEmail: string | null | undefined,
   onWorkspace: (ws: WorkspaceDoc | null) => void,
   onDatasetMetas: (metas: Partial<Record<DatasetKey, DatasetMetaDoc>>) => void,
   onSyncLogs: (logs: SyncLogItem[]) => void
 ): Unsubscribe {
+  const isAdmin = isOperatorAdminEmail(userEmail);
   const wsPath = `workspaces/${workspaceId}`;
   const unsubWs = onSnapshot(
     doc(db, 'workspaces', workspaceId),
     (snap) => {
-      onWorkspace(snap.exists() ? (snap.data() as WorkspaceDoc) : null);
+      const data = snap.exists() ? (snap.data() as WorkspaceDoc) : null;
+      onWorkspace(data ? { ...data, autoSync: true } : null);
     },
     (error) => {
       handleFirestoreError(error, OperationType.GET, wsPath);
@@ -115,10 +143,10 @@ export function subscribeWorkspaceCloudState(
   );
 
   const datasetsPath = `workspaces/${workspaceId}/datasets`;
-  const datasetsQ = query(
-    collection(db, datasetsPath),
-    where('ownerId', '==', ownerId)
-  );
+  const datasetsQ = isAdmin
+    ? query(collection(db, datasetsPath))
+    : query(collection(db, datasetsPath), where('ownerId', '==', ownerId));
+
   const unsubDatasets = onSnapshot(
     datasetsQ,
     (snap) => {
@@ -139,12 +167,15 @@ export function subscribeWorkspaceCloudState(
   );
 
   const logsPath = `workspaces/${workspaceId}/syncLogs`;
-  const logsQ = query(
-    collection(db, logsPath),
-    where('ownerId', '==', ownerId),
-    orderBy('createdAt', 'desc'),
-    limit(25)
-  );
+  const logsQ = isAdmin
+    ? query(collection(db, logsPath), orderBy('createdAt', 'desc'), limit(25))
+    : query(
+        collection(db, logsPath),
+        where('ownerId', '==', ownerId),
+        orderBy('createdAt', 'desc'),
+        limit(25)
+      );
+
   const unsubLogs = onSnapshot(
     logsQ,
     (snap) => {
@@ -175,6 +206,25 @@ export function subscribeWorkspaceCloudState(
     unsubDatasets();
     unsubLogs();
   };
+}
+
+export async function readDatasetMetaFromCloud(
+  workspaceId: string,
+  datasetKey: DatasetKey
+): Promise<DatasetMetaDoc | null> {
+  const metaPath = `workspaces/${workspaceId}/datasets/${datasetKey}`;
+  try {
+    const snap = await getDoc(doc(db, 'workspaces', workspaceId, 'datasets', datasetKey));
+    if (!snap.exists()) return null;
+    const data = snap.data() as DatasetMetaDoc;
+    const ts = data.updatedAt as { toMillis?: () => number } | undefined;
+    return {
+      ...data,
+      updatedAtMs: ts?.toMillis ? ts.toMillis() : Date.now(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, metaPath);
+  }
 }
 
 export async function loadDatasetRowsFromCloud<K extends DatasetKey>(
@@ -298,17 +348,26 @@ export async function saveDatasetToCloud<K extends DatasetKey>(params: {
   try {
     let metaExists = false;
     let prevChunkCount = 0;
+    let existingOwnerId = ownerId;
     if (knownMeta !== undefined) {
       metaExists = knownMeta !== null;
       prevChunkCount = knownMeta ? Math.max(0, Number(knownMeta.chunkCount || 0)) : 0;
+      if (knownMeta?.ownerId) {
+        existingOwnerId = knownMeta.ownerId;
+      }
     } else {
       const existingMeta = await getDoc(metaRef);
       metaExists = existingMeta.exists();
-      prevChunkCount = metaExists
-        ? Math.max(0, Number((existingMeta.data() as DatasetMetaDoc).chunkCount || 0))
-        : 0;
+      if (metaExists) {
+        const metaObj = existingMeta.data() as DatasetMetaDoc;
+        prevChunkCount = Math.max(0, Number(metaObj.chunkCount || 0));
+        if (metaObj.ownerId) {
+          existingOwnerId = metaObj.ownerId;
+        }
+      }
     }
 
+    const effectiveOwnerId = existingOwnerId || ownerId;
     const sanitizedRows = rows.map((r) => sanitizeRowForFirestore(r));
 
     // Start at CHUNK_SIZE (120, max permitted by firestore.rules) and shrink uniformly if a chunk approaches 1 MiB
@@ -330,7 +389,7 @@ export async function saveDatasetToCloud<K extends DatasetKey>(params: {
 
     const safeHeaders = sanitizeHeaders(headers);
     const baseMeta = {
-      ownerId,
+      ownerId: effectiveOwnerId,
       workspaceId,
       datasetKey,
       sourceName: sourceName.slice(0, 180) || `${datasetKey}.csv`,
@@ -346,7 +405,7 @@ export async function saveDatasetToCloud<K extends DatasetKey>(params: {
     const logId = `log_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const logRef = doc(db, 'workspaces', workspaceId, 'syncLogs', logId);
     const logPayload = {
-      ownerId,
+      ownerId: effectiveOwnerId,
       workspaceId,
       datasetKey,
       action,
@@ -392,7 +451,7 @@ export async function saveDatasetToCloud<K extends DatasetKey>(params: {
 
       const chunkRef = doc(db, chunksPath, `chunk_${i}`);
       batch.set(chunkRef, {
-        ownerId,
+        ownerId: effectiveOwnerId,
         workspaceId,
         datasetKey,
         chunkIndex: i,
@@ -482,6 +541,7 @@ export async function updateDatasetRowInCloud<K extends DatasetKey>(params: {
     }
 
     const metaData = existingMeta.data() as DatasetMetaDoc;
+    const effectiveOwnerId = metaData.ownerId || ownerId;
     const nextHash = makeEditedSourceHash(metaData.sourceHash || fallbackSourceHash);
     const detectedChunkSize = CHUNK_SIZE_CANDIDATES.find(
       (size) => Math.ceil(allRows.length / size) === metaData.chunkCount
@@ -490,7 +550,7 @@ export async function updateDatasetRowInCloud<K extends DatasetKey>(params: {
     if (!detectedChunkSize) {
       await saveDatasetToCloud({
         workspaceId,
-        ownerId,
+        ownerId: effectiveOwnerId,
         datasetKey,
         rows: allRows,
         headers: metaData.headers?.length ? metaData.headers : fallbackHeaders,
@@ -500,6 +560,7 @@ export async function updateDatasetRowInCloud<K extends DatasetKey>(params: {
         externalUrl: metaData.externalUrl || fallbackExternalUrl,
         action,
         summary,
+        knownMeta: metaData,
       });
       return nextHash;
     }
@@ -538,7 +599,7 @@ export async function updateDatasetRowInCloud<K extends DatasetKey>(params: {
       });
     } else {
       batch.set(chunkRef, {
-        ownerId,
+        ownerId: effectiveOwnerId,
         workspaceId,
         datasetKey,
         chunkIndex,
@@ -548,7 +609,7 @@ export async function updateDatasetRowInCloud<K extends DatasetKey>(params: {
     }
 
     batch.set(logRef, {
-      ownerId,
+      ownerId: effectiveOwnerId,
       workspaceId,
       datasetKey,
       action,

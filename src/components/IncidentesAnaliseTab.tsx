@@ -11,12 +11,14 @@ import {
   Download,
   TrendingDown,
   TrendingUp,
+  Users,
   X,
 } from 'lucide-react';
-import type { IncidenteRecord } from '../types/operations';
+import type { EquipeRecord, IncidenteRecord } from '../types/operations';
 import { exportRowsToCsv, parseBrDateTime } from '../utils/parsers';
+import { BrazilGoogleMapCard } from './BrazilGoogleMapCard';
 import { MultiSelectFilter } from './MultiSelectFilter';
-import { classifyPrazo, EMPTY_VALUE } from '../hooks/useIncidentesFilters';
+import { classifyPrazo, EMPTY_VALUE, toggleItem } from '../hooks/useIncidentesFilters';
 
 type DateFilterMode = 'month' | 'days' | 'period';
 
@@ -84,16 +86,73 @@ function parseIsoDayMs(dayKey: string): number | null {
   return new Date(y, m - 1, d).getTime();
 }
 
+function formatAvgPtBr(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0';
+  if (value >= 100) return Math.round(value).toLocaleString('pt-BR');
+  return value.toFixed(1).replace('.', ',');
+}
+
+function formatAxisTickPtBr(value: number): string {
+  if (Number.isInteger(value)) return value.toLocaleString('pt-BR');
+  return value.toFixed(2).replace(/0$/, '').replace('.', ',');
+}
+
+function normalizeMatchKey(raw: string): string {
+  return (raw || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9 ]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripCmPrefix(normKey: string): string {
+  return normKey
+    .replace(/^(CM|BASE|POLO|FILIAL|REGIONAL|AREA|MACROAREA)\s+/, '')
+    .trim();
+}
+
+function isEquipeVacancy(row: EquipeRecord): boolean {
+  const idFunc = row.idFunc || row.idTel || '';
+  const func = row.funcionario || row.tecnico || '';
+  const fields = `${normalizeMatchKey(idFunc)} ${normalizeMatchKey(func)} ${normalizeMatchKey(row.situacao)}`;
+  return (
+    fields.includes('CONTRATAR') ||
+    fields.includes('VAGA') ||
+    fields.includes('REPOR') ||
+    fields.includes('EM ABERTO')
+  );
+}
+
+function isEquipeInactive(row: EquipeRecord): boolean {
+  const sit = normalizeMatchKey(row.situacao);
+  return sit.includes('INATIV') || sit.includes('DESLIGAD') || sit.includes('DEMITID');
+}
+
+function isEquipeAway(row: EquipeRecord): boolean {
+  const func = row.funcionario || row.tecnico || '';
+  const fields = `${normalizeMatchKey(func)} ${normalizeMatchKey(row.situacao)}`;
+  return (
+    fields.includes('AFASTAD') ||
+    fields.includes('ATESTAD') ||
+    fields.includes('LICENC') ||
+    fields.includes('FERIAS')
+  );
+}
+
 export function IncidentesAnaliseTab({
   rows,
+  equipes = [],
   onUploadFile,
 }: {
   rows: IncidenteRecord[];
+  equipes?: EquipeRecord[];
   onUploadFile: (file: File) => Promise<void>;
 }) {
   const parsedRows = useMemo<ParsedCreationRow[]>(() => {
     return rows.map((row, index) => {
-      const createdAt = parseBrDateTime(row.dataAbertura || row.dataCriacao);
+      const createdAt = parseBrDateTime(row.dataCriacao || row.dataAbertura || '');
       const monthKey = createdAt ? toMonthKey(createdAt) : null;
       const dayKey = createdAt ? toDayKey(createdAt) : null;
       const dayMs = createdAt
@@ -157,6 +216,7 @@ export function IncidentesAnaliseTab({
   const [municipioFilters, setMunicipioFilters] = useState<string[]>([]);
   const [selectedHour, setSelectedHour] = useState<number | null>(null);
   const [hoveredHour, setHoveredHour] = useState<number | null>(null);
+  const [hoveredAvgHour, setHoveredAvgHour] = useState<number | null>(null);
   const [page, setPage] = useState(1);
 
   // Sync defaults when dataset loads or changes
@@ -327,13 +387,52 @@ export function IncidentesAnaliseTab({
     const activeDaysCount = activeDaySet.size;
     const avgPerDay = activeDaysCount > 0 ? total / activeDaysCount : 0;
 
+    // Number of calendar days in the active filter period for daily hourly average
+    let periodDaysCount = activeDaysCount;
+    if (filterMode === 'days') {
+      periodDaysCount = selectedDays.length;
+    } else if (filterMode === 'period') {
+      const sMs = parseIsoDayMs(periodStart);
+      const eMs = parseIsoDayMs(periodEnd);
+      if (sMs !== null && eMs !== null && eMs >= sMs) {
+        periodDaysCount = Math.max(activeDaysCount, Math.round((eMs - sMs) / 86_400_000) + 1);
+      }
+    } else if (filterMode === 'month') {
+      if (selectedMonth && selectedMonth !== 'ALL') {
+        const [yStr, mStr] = selectedMonth.split('-');
+        const y = Number.parseInt(yStr, 10);
+        const m = Number.parseInt(mStr, 10);
+        if (Number.isFinite(y) && Number.isFinite(m)) {
+          const lastDay = new Date(y, m, 0).getDate();
+          const monthStartKey = `${yStr}-${mStr}-01`;
+          const monthEndKey = `${yStr}-${mStr}-${String(lastDay).padStart(2, '0')}`;
+          const clampedStart =
+            minDayKey && minDayKey > monthStartKey ? minDayKey : monthStartKey;
+          const clampedEnd = maxDayKey && maxDayKey < monthEndKey ? maxDayKey : monthEndKey;
+          const sMs = parseIsoDayMs(clampedStart);
+          const eMs = parseIsoDayMs(clampedEnd);
+          if (sMs !== null && eMs !== null && eMs >= sMs) {
+            periodDaysCount = Math.max(activeDaysCount, Math.round((eMs - sMs) / 86_400_000) + 1);
+          }
+        }
+      } else if (minDayKey && maxDayKey) {
+        const sMs = parseIsoDayMs(minDayKey);
+        const eMs = parseIsoDayMs(maxDayKey);
+        if (sMs !== null && eMs !== null && eMs >= sMs) {
+          periodDaysCount = Math.max(activeDaysCount, Math.round((eMs - sMs) / 86_400_000) + 1);
+        }
+      }
+    }
+
     const enriched = buckets.map((b) => {
       const topTa = Array.from(b.topTaMap.entries()).sort((a, b2) => b2[1] - a[1])[0];
+      const avgHourPerDay = periodDaysCount > 0 ? b.count / periodDaysCount : 0;
       return {
         hour: b.hour,
         label: b.label,
         rangeLabel: b.rangeLabel,
         count: b.count,
+        avgPerDay: avgHourPerDay,
         dentroPrazo: b.dentroPrazo,
         foraPrazo: b.foraPrazo,
         pct: total > 0 ? (b.count / total) * 100 : 0,
@@ -341,6 +440,9 @@ export function IncidentesAnaliseTab({
         topTa: topTa ? { name: topTa[0], count: topTa[1] } : null,
       };
     });
+
+    const maxAvgPerDay = periodDaysCount > 0 ? maxCount / periodDaysCount : 0;
+    const avgHourlyPerDayOverall = periodDaysCount > 0 ? avgPerHour / periodDaysCount : 0;
 
     return {
       buckets: enriched,
@@ -362,8 +464,20 @@ export function IncidentesAnaliseTab({
       avgPerHour,
       activeDaysCount,
       avgPerDay,
+      periodDaysCount,
+      maxAvgPerDay,
+      avgHourlyPerDayOverall,
     };
-  }, [periodFilteredRows]);
+  }, [
+    periodFilteredRows,
+    filterMode,
+    selectedMonth,
+    selectedDays,
+    periodStart,
+    periodEnd,
+    minDayKey,
+    maxDayKey,
+  ]);
 
   const activePeriodSummary = useMemo(() => {
     if (filterMode === 'month') {
@@ -397,6 +511,36 @@ export function IncidentesAnaliseTab({
     });
   }, [periodFilteredRows, selectedHour]);
 
+  const locationBubbles = useMemo(() => {
+    const startMs = filterMode === 'period' ? parseIsoDayMs(periodStart) : null;
+    const endMs = filterMode === 'period' ? parseIsoDayMs(periodEnd) : null;
+    const selectedDaySet = new Set(selectedDays);
+    const map = new Map<string, { uf: string; localidade: string; count: number }>();
+
+    for (const item of cmFilteredRows) {
+      if (!item.createdAt) continue;
+      if (filterMode === 'month') {
+        if (selectedMonth && selectedMonth !== 'ALL' && item.monthKey !== selectedMonth) continue;
+      } else if (filterMode === 'days') {
+        if (selectedDaySet.size === 0 || !item.dayKey || !selectedDaySet.has(item.dayKey)) continue;
+      } else {
+        if (startMs !== null && (item.dayMs === null || item.dayMs < startMs)) continue;
+        if (endMs !== null && (item.dayMs === null || item.dayMs > endMs)) continue;
+      }
+      if (selectedHour !== null && item.hour !== selectedHour) continue;
+
+      const uf = (item.row.uf || '').trim();
+      const localidade = (item.row.localidadeNome || '').trim();
+      if (!localidade) continue;
+      const key = `${uf}|${localidade}`;
+      const cur = map.get(key) || { uf, localidade, count: 0 };
+      cur.count += 1;
+      map.set(key, cur);
+    }
+
+    return Array.from(map.entries()).map(([key, val]) => ({ key, ...val }));
+  }, [cmFilteredRows, filterMode, selectedMonth, selectedDays, periodStart, periodEnd, selectedHour]);
+
   const topTiposTa = useMemo(() => {
     const map = new Map<string, number>();
     for (const item of detailRows) {
@@ -408,6 +552,207 @@ export function IncidentesAnaliseTab({
       .slice(0, 6)
       .map(([name, count]) => ({ name, count }));
   }, [detailRows]);
+
+  const topTiposAlarme = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of detailRows) {
+      const key = item.row.tipoAlarme || EMPTY_VALUE;
+      map.set(key, (map.get(key) || 0) + 1);
+    }
+    return Array.from(map.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([name, count]) => ({ name, count }));
+  }, [detailRows]);
+
+  // Base de técnicos por CM (Equipes) cruzada com eventos registrados por CM no recorte
+  const cmTechStats = useMemo(() => {
+    interface TechBucket {
+      key: string;
+      labelCounts: Map<string, number>;
+      ufCounts: Map<string, number>;
+      existingCount: number;
+      activeCount: number;
+      awayCount: number;
+    }
+
+    const selectedUfSet = new Set(ufFilters.map((u) => u.trim().toUpperCase()));
+    const techByNormKey = new Map<string, TechBucket>();
+
+    for (const eq of equipes) {
+      const cmRaw = (eq.cm || eq.macroarea || '').trim();
+      const cmNorm = normalizeMatchKey(cmRaw);
+      if (!cmNorm || cmNorm === 'SEM CM' || cmNorm === 'NAO INFORMADO' || cmNorm === 'N A') {
+        continue;
+      }
+      const uf = (eq.uf || '').trim().toUpperCase();
+      if (selectedUfSet.size > 0 && uf && !selectedUfSet.has(uf)) {
+        continue;
+      }
+
+      if (isEquipeVacancy(eq) || isEquipeInactive(eq)) {
+        continue;
+      }
+
+      let bucket = techByNormKey.get(cmNorm);
+      if (!bucket) {
+        bucket = {
+          key: cmNorm,
+          labelCounts: new Map(),
+          ufCounts: new Map(),
+          existingCount: 0,
+          activeCount: 0,
+          awayCount: 0,
+        };
+        techByNormKey.set(cmNorm, bucket);
+      }
+
+      bucket.labelCounts.set(cmRaw, (bucket.labelCounts.get(cmRaw) || 0) + 1);
+      if (uf) bucket.ufCounts.set(uf, (bucket.ufCounts.get(uf) || 0) + 1);
+      bucket.existingCount += 1;
+      if (isEquipeAway(eq)) {
+        bucket.awayCount += 1;
+      } else {
+        bucket.activeCount += 1;
+      }
+    }
+
+    const strippedTechIndex = new Map<string, TechBucket | null>();
+    for (const bucket of techByNormKey.values()) {
+      const stripped = stripCmPrefix(bucket.key);
+      if (!stripped) continue;
+      if (!strippedTechIndex.has(stripped)) {
+        strippedTechIndex.set(stripped, bucket);
+      } else {
+        strippedTechIndex.set(stripped, null); // ambiguous prefix-stripped match
+      }
+    }
+
+    const resolveTechBucket = (cmNorm: string): TechBucket | null => {
+      const direct = techByNormKey.get(cmNorm);
+      if (direct) return direct;
+      const stripped = stripCmPrefix(cmNorm);
+      if (!stripped) return null;
+      return strippedTechIndex.get(stripped) || null;
+    };
+
+    interface EventCmBucket {
+      key: string;
+      label: string;
+      ufCounts: Map<string, number>;
+      eventsCount: number;
+    }
+
+    const eventByCm = new Map<string, EventCmBucket>();
+    for (const item of detailRows) {
+      const cmRaw = (item.row.cm || '').trim();
+      if (!cmRaw) continue;
+      const cmNorm = normalizeMatchKey(cmRaw);
+      if (!cmNorm) continue;
+
+      let cur = eventByCm.get(cmNorm);
+      if (!cur) {
+        cur = {
+          key: cmNorm,
+          label: cmRaw,
+          ufCounts: new Map(),
+          eventsCount: 0,
+        };
+        eventByCm.set(cmNorm, cur);
+      }
+      cur.eventsCount += 1;
+      const uf = (item.row.uf || '').trim().toUpperCase();
+      if (uf) cur.ufCounts.set(uf, (cur.ufCounts.get(uf) || 0) + 1);
+    }
+
+    for (const cmFilter of cmFilters) {
+      const cmNorm = normalizeMatchKey(cmFilter);
+      if (cmNorm && !eventByCm.has(cmNorm)) {
+        eventByCm.set(cmNorm, {
+          key: cmNorm,
+          label: cmFilter,
+          ufCounts: new Map(),
+          eventsCount: 0,
+        });
+      }
+    }
+
+    const rowsList = Array.from(eventByCm.values())
+      .map((ev) => {
+        const tech = resolveTechBucket(ev.key);
+        const techTotal = tech?.existingCount || 0;
+        const techActive = tech?.activeCount || 0;
+        const techAway = tech?.awayCount || 0;
+        const primaryUf =
+          Array.from(ev.ufCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] ||
+          (tech
+            ? Array.from(tech.ufCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] || ''
+            : '');
+        const eventsPerTech = techTotal > 0 ? ev.eventsCount / techTotal : null;
+        const eventsPerActiveTech = techActive > 0 ? ev.eventsCount / techActive : null;
+        const eventsPerTechPerDay =
+          techTotal > 0 && hourlyStats.periodDaysCount > 0
+            ? ev.eventsCount / techTotal / hourlyStats.periodDaysCount
+            : null;
+
+        return {
+          key: ev.key,
+          cm: ev.label,
+          uf: primaryUf,
+          eventsCount: ev.eventsCount,
+          techTotal,
+          techActive,
+          techAway,
+          eventsPerTech,
+          eventsPerActiveTech,
+          eventsPerTechPerDay,
+        };
+      })
+      .sort((a, b) => {
+        const aVal = a.eventsPerTech ?? -1;
+        const bVal = b.eventsPerTech ?? -1;
+        if (bVal !== aVal) return bVal - aVal;
+        return b.eventsCount - a.eventsCount || a.cm.localeCompare(b.cm, 'pt-BR');
+      });
+
+    let matchedEvents = 0;
+    let matchedTechs = 0;
+    let matchedActiveTechs = 0;
+    let matchedCmCount = 0;
+    let maxEventsPerTech = 0;
+
+    for (const r of rowsList) {
+      if (r.techTotal > 0) {
+        matchedEvents += r.eventsCount;
+        matchedTechs += r.techTotal;
+        matchedActiveTechs += r.techActive;
+        matchedCmCount += 1;
+        if (r.eventsPerTech !== null && r.eventsPerTech > maxEventsPerTech) {
+          maxEventsPerTech = r.eventsPerTech;
+        }
+      }
+    }
+
+    const overallEventsPerTech = matchedTechs > 0 ? matchedEvents / matchedTechs : null;
+    const overallEventsPerActiveTech =
+      matchedActiveTechs > 0 ? matchedEvents / matchedActiveTechs : null;
+    const overallEventsPerTechPerDay =
+      matchedTechs > 0 && hourlyStats.periodDaysCount > 0
+        ? matchedEvents / matchedTechs / hourlyStats.periodDaysCount
+        : null;
+
+    return {
+      rows: rowsList,
+      matchedEvents,
+      matchedTechs,
+      matchedActiveTechs,
+      matchedCmCount,
+      maxEventsPerTech,
+      overallEventsPerTech,
+      overallEventsPerActiveTech,
+      overallEventsPerTechPerDay,
+    };
+  }, [equipes, ufFilters, detailRows, cmFilters, hourlyStats.periodDaysCount]);
 
   const totalPages = Math.max(1, Math.ceil(detailRows.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -433,7 +778,19 @@ export function IncidentesAnaliseTab({
   const yTicks = [0, yStep, yStep * 2, yStep * 3, yTop];
   const avgLineY = padT + plotH - (Math.min(yTop, hourlyStats.avgPerHour) / yTop) * plotH;
 
+  const avgStepCandidates = [0.25, 0.5, 1, 2, 5, 10, 20, 25, 50, 100, 250, 500];
+  const avgYStep =
+    hourlyStats.maxAvgPerDay <= 0
+      ? 1
+      : avgStepCandidates.find((s) => s * 4 >= hourlyStats.maxAvgPerDay) ??
+        Math.ceil(Math.max(1, hourlyStats.maxAvgPerDay) / 4 / 100) * 100;
+  const avgYTop = Math.max(1, avgYStep * 4);
+  const avgYTicks = [0, avgYStep, avgYStep * 2, avgYStep * 3, avgYTop];
+  const avgOverallLineY =
+    padT + plotH - (Math.min(avgYTop, hourlyStats.avgHourlyPerDayOverall) / avgYTop) * plotH;
+
   const activeHover = hoveredHour !== null ? hourlyStats.buckets[hoveredHour] : null;
+  const activeAvgHover = hoveredAvgHour !== null ? hourlyStats.buckets[hoveredAvgHour] : null;
 
   const currentMonthIdx = availableMonths.indexOf(selectedMonth);
 
@@ -507,6 +864,8 @@ export function IncidentesAnaliseTab({
                   Faixa_Horaria: b.rangeLabel,
                   Hora: b.label,
                   Eventos_Abertos: b.count,
+                  Media_Entrantes_Por_Dia: b.avgPerDay.toFixed(2).replace('.', ','),
+                  Dias_No_Periodo: hourlyStats.periodDaysCount,
                   Participacao_Pct: `${b.pct.toFixed(1).replace('.', ',')}%`,
                   Dentro_Prazo: b.dentroPrazo,
                   Fora_Prazo: b.foraPrazo,
@@ -964,8 +1323,8 @@ export function IncidentesAnaliseTab({
         </div>
       </div>
 
-      {/* 4 KPI Summary Cards */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      {/* 5 KPI Summary Cards */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
         <div className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:border-slate-800 dark:bg-slate-900">
           <div className="flex items-center gap-2">
             <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-teal-50 text-teal-600 dark:bg-teal-950/60 dark:text-teal-400">
@@ -1039,6 +1398,39 @@ export function IncidentesAnaliseTab({
           </p>
           <p className="mt-1 text-xs tabular-nums text-slate-500 dark:text-slate-400">
             {hourlyStats.avgPerDay.toFixed(1).replace('.', ',')} eventos / dia ativo
+          </p>
+        </div>
+
+        <div className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex items-center gap-2">
+            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-400">
+              <Users className="h-4 w-4" />
+            </span>
+            <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-slate-500 dark:text-slate-400">
+              Média eventos / técnico
+            </span>
+          </div>
+          <p className="mt-3 font-display text-3xl font-bold tracking-tight tabular-nums text-slate-900 dark:text-slate-100">
+            {cmTechStats.overallEventsPerTech !== null
+              ? formatAvgPtBr(cmTechStats.overallEventsPerTech)
+              : '—'}
+            <span className="ml-1 text-sm font-medium text-slate-400 dark:text-slate-500">
+              / téc.
+            </span>
+          </p>
+          <p className="mt-1 text-xs tabular-nums text-slate-500 dark:text-slate-400">
+            {cmTechStats.matchedTechs > 0 ? (
+              <>
+                {cmTechStats.matchedEvents.toLocaleString('pt-BR')} ev. ·{' '}
+                {cmTechStats.matchedTechs.toLocaleString('pt-BR')} téc. ({cmTechStats.matchedCmCount}{' '}
+                {cmTechStats.matchedCmCount === 1 ? 'CM' : 'CMs'})
+                {cmTechStats.overallEventsPerTechPerDay !== null
+                  ? ` · ${cmTechStats.overallEventsPerTechPerDay.toFixed(2).replace('.', ',')}/téc./dia`
+                  : ''}
+              </>
+            ) : (
+              'Sem técnicos por CM vinculados'
+            )}
           </p>
         </div>
       </div>
@@ -1275,6 +1667,450 @@ export function IncidentesAnaliseTab({
         </p>
       </div>
 
+      {/* Second Bar Chart: Média de entrantes por horário por dia */}
+      <div className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:border-slate-800 dark:bg-slate-900">
+        <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <p className="text-[11px] font-semibold uppercase tracking-[0.06em] text-slate-500 dark:text-slate-400">
+              Média diária por faixa horária (00h às 23h) · {hourlyStats.periodDaysCount}{' '}
+              {hourlyStats.periodDaysCount === 1 ? 'dia no período' : 'dias no período'}
+            </p>
+            <h2 className="mt-0.5 font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+              Média de entrantes por horário por dia
+            </h2>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-2.5 w-2.5 rounded-xs bg-indigo-500" />
+              Média / dia
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-2.5 w-2.5 rounded-xs bg-amber-500" />
+              Pico médio
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="inline-block h-0 w-4 border-t border-dashed border-slate-400 dark:border-slate-500" />
+              Média geral ({formatAvgPtBr(hourlyStats.avgHourlyPerDayOverall)}/dia)
+            </span>
+            {selectedHour !== null && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedHour(null);
+                  setPage(1);
+                }}
+                className="rounded-md bg-blue-50 px-2.5 py-1 font-semibold text-blue-700 hover:bg-blue-100 dark:bg-blue-950/60 dark:text-blue-300"
+              >
+                Hora {String(selectedHour).padStart(2, '0')}h · Limpar filtro
+              </button>
+            )}
+          </div>
+        </div>
+
+        {hourlyStats.total === 0 ? (
+          <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-slate-200 py-14 text-center dark:border-slate-800">
+            <Clock className="h-7 w-7 text-slate-300 dark:text-slate-600" />
+            <p className="mt-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
+              Nenhum evento aberto encontrado para calcular a média diária
+            </p>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Ajuste o mês, os dias selecionados, o período, a UF, o CM ou o município.
+            </p>
+          </div>
+        ) : (
+          <div className="relative w-full">
+            <svg
+              viewBox={`0 0 ${width} ${height}`}
+              className="h-[270px] w-full overflow-visible select-none"
+              onMouseLeave={() => setHoveredAvgHour(null)}
+            >
+              {/* Horizontal grid lines + Y ticks */}
+              {avgYTicks.map((tick) => {
+                const y = padT + plotH - (tick / avgYTop) * plotH;
+                return (
+                  <g key={tick}>
+                    <line
+                      x1={padL}
+                      x2={width - padR}
+                      y1={y}
+                      y2={y}
+                      className="stroke-slate-200/80 dark:stroke-slate-800"
+                      strokeWidth={1}
+                    />
+                    <text
+                      x={padL - 8}
+                      y={y + 3.5}
+                      textAnchor="end"
+                      className="fill-slate-400 font-mono text-[11px] tabular-nums dark:fill-slate-500"
+                    >
+                      {formatAxisTickPtBr(tick)}
+                    </text>
+                  </g>
+                );
+              })}
+
+              {/* Overall daily-average dashed reference line */}
+              {hourlyStats.avgHourlyPerDayOverall > 0 && (
+                <line
+                  x1={padL}
+                  x2={width - padR}
+                  y1={avgOverallLineY}
+                  y2={avgOverallLineY}
+                  strokeDasharray="4 4"
+                  strokeWidth={1.2}
+                  className="stroke-slate-400/80 dark:stroke-slate-500/80"
+                />
+              )}
+
+              {/* 24 Hour Average Bars */}
+              {hourlyStats.buckets.map((b, idx) => {
+                const slotW = plotW / 24;
+                const barW = Math.max(14, slotW * 0.66);
+                const x = padL + idx * slotW + (slotW - barW) / 2;
+                const barH = b.avgPerDay > 0 ? Math.max(3, (b.avgPerDay / avgYTop) * plotH) : 0;
+                const y = padT + plotH - barH;
+                const isSelected = selectedHour === b.hour;
+                const isHovered = hoveredAvgHour === b.hour;
+                const dimmed = selectedHour !== null && !isSelected;
+
+                let fill = b.isPeak ? '#f59e0b' : '#6366f1';
+                if (isSelected) fill = '#2563eb';
+                else if (isHovered && !b.isPeak) fill = '#4f46e5';
+
+                return (
+                  <g
+                    key={b.hour}
+                    className="cursor-pointer"
+                    onMouseEnter={() => setHoveredAvgHour(b.hour)}
+                    onClick={() => {
+                      setSelectedHour((prev) => (prev === b.hour ? null : b.hour));
+                      setPage(1);
+                    }}
+                  >
+                    <rect
+                      x={padL + idx * slotW}
+                      y={padT}
+                      width={slotW}
+                      height={plotH + 24}
+                      fill="transparent"
+                    />
+
+                    {(isHovered || isSelected) && (
+                      <rect
+                        x={x - 2}
+                        y={padT}
+                        width={barW + 4}
+                        height={plotH}
+                        rx={4}
+                        className="fill-slate-100/70 dark:fill-slate-800/60"
+                      />
+                    )}
+
+                    {barH > 0 && (
+                      <rect
+                        x={x}
+                        y={y}
+                        width={barW}
+                        height={barH}
+                        rx={3.5}
+                        fill={fill}
+                        opacity={dimmed ? 0.38 : 1}
+                        className="transition-opacity"
+                      />
+                    )}
+
+                    {b.avgPerDay > 0 && (
+                      <text
+                        x={x + barW / 2}
+                        y={Math.max(12, y - 5)}
+                        textAnchor="middle"
+                        className={`font-mono text-[9.5px] font-semibold tabular-nums ${
+                          isSelected
+                            ? 'fill-blue-700 dark:fill-blue-300'
+                            : b.isPeak
+                              ? 'fill-amber-600 dark:fill-amber-400'
+                              : 'fill-slate-600 dark:fill-slate-300'
+                        }`}
+                      >
+                        {formatAvgPtBr(b.avgPerDay)}
+                      </text>
+                    )}
+
+                    <text
+                      x={x + barW / 2}
+                      y={height - 10}
+                      textAnchor="middle"
+                      className={`font-mono text-[10.5px] tabular-nums ${
+                        isSelected
+                          ? 'fill-blue-700 font-bold dark:fill-blue-300'
+                          : isHovered
+                            ? 'fill-slate-900 font-semibold dark:fill-white'
+                            : 'fill-slate-500 dark:fill-slate-400'
+                      }`}
+                    >
+                      {b.label}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+
+            {activeAvgHover && (
+              <div
+                className="pointer-events-none absolute top-2 z-10 min-w-[195px] -translate-x-1/2 rounded-lg border border-slate-700/80 bg-slate-900 px-3 py-2 text-xs text-white shadow-lg dark:border-slate-700 dark:bg-slate-950"
+                style={{
+                  left: `${Math.min(
+                    88,
+                    Math.max(
+                      12,
+                      ((padL + ((activeAvgHover.hour + 0.5) * plotW) / 24) / width) * 100
+                    )
+                  )}%`,
+                }}
+              >
+                <div className="flex items-center justify-between gap-3 font-semibold">
+                  <span>{activeAvgHover.rangeLabel}</span>
+                  <span className="font-mono tabular-nums text-indigo-300">
+                    {activeAvgHover.pct.toFixed(1).replace('.', ',')}%
+                  </span>
+                </div>
+                <div className="mt-0.5 font-mono font-bold tabular-nums text-slate-100">
+                  {formatAvgPtBr(activeAvgHover.avgPerDay)} entrantes / dia
+                </div>
+                <div className="mt-0.5 text-[11px] tabular-nums text-slate-300">
+                  Total: {activeAvgHover.count.toLocaleString('pt-BR')} em{' '}
+                  {hourlyStats.periodDaysCount}{' '}
+                  {hourlyStats.periodDaysCount === 1 ? 'dia' : 'dias'}
+                </div>
+                {activeAvgHover.topTa && (
+                  <div className="mt-0.5 truncate text-[11px] text-slate-300">
+                    Principal TA: {activeAvgHover.topTa.name} ({activeAvgHover.topTa.count})
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        <p className="mt-2 text-[11px] text-slate-400 dark:text-slate-500">
+          Cálculo: total de eventos abertos na faixa horária dividido pelos{' '}
+          {hourlyStats.periodDaysCount}{' '}
+          {hourlyStats.periodDaysCount === 1 ? 'dia' : 'dias'} do período filtrado.
+        </p>
+      </div>
+
+      {/* Média de Eventos por Técnico por CM */}
+      <div className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:border-slate-800 dark:bg-slate-900">
+        <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <p className="text-[11px] font-semibold uppercase tracking-[0.06em] text-slate-500 dark:text-slate-400">
+              Capacidade operacional · Base de Equipes × Eventos por CM
+              {selectedHour !== null ? ` · ${String(selectedHour).padStart(2, '0')}h` : ''}
+            </p>
+            <h2 className="mt-0.5 font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+              Média de eventos por técnico por CM
+            </h2>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 dark:text-slate-300">
+            {cmTechStats.overallEventsPerTech !== null && (
+              <span className="font-mono text-[11px] tabular-nums">
+                Média geral:{' '}
+                <strong className="text-slate-900 dark:text-slate-100">
+                  {formatAvgPtBr(cmTechStats.overallEventsPerTech)} ev./téc.
+                </strong>
+                {cmTechStats.overallEventsPerActiveTech !== null && (
+                  <span className="text-slate-400 dark:text-slate-500">
+                    {' '}
+                    ({formatAvgPtBr(cmTechStats.overallEventsPerActiveTech)} / ativo)
+                  </span>
+                )}
+              </span>
+            )}
+
+            <button
+              type="button"
+              disabled={cmTechStats.rows.length === 0}
+              onClick={() =>
+                exportRowsToCsv(
+                  'incidentes-media-eventos-por-tecnico-cm.csv',
+                  cmTechStats.rows.map((r) => ({
+                    CM: r.cm,
+                    UF: r.uf,
+                    Eventos_Registrados: r.eventsCount,
+                    Tecnicos_Base: r.techTotal,
+                    Tecnicos_Ativos: r.techActive,
+                    Afastados_Ferias: r.techAway,
+                    Media_Eventos_Por_Tecnico:
+                      r.eventsPerTech !== null ? r.eventsPerTech.toFixed(2).replace('.', ',') : '',
+                    Media_Eventos_Por_Tecnico_Ativo:
+                      r.eventsPerActiveTech !== null
+                        ? r.eventsPerActiveTech.toFixed(2).replace('.', ',')
+                        : '',
+                    Media_Eventos_Por_Tecnico_Dia:
+                      r.eventsPerTechPerDay !== null
+                        ? r.eventsPerTechPerDay.toFixed(2).replace('.', ',')
+                        : '',
+                    Dias_No_Periodo: hourlyStats.periodDaysCount,
+                  }))
+                )
+              }
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Exportar CM / Técnico CSV
+            </button>
+          </div>
+        </div>
+
+        {cmTechStats.rows.length === 0 ? (
+          <p className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+            Nenhum evento com CM identificado para os filtros selecionados.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[680px] border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 text-[11px] font-semibold text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                  <th className="py-2 pr-3">CM</th>
+                  <th className="py-2 pr-3 text-right">Eventos</th>
+                  <th className="py-2 pr-3 text-right">Técnicos (Ativos)</th>
+                  <th className="py-2 pr-3 text-right">Eventos / Técnico</th>
+                  <th className="py-2 pr-3 text-right">Eventos / Téc. Ativo</th>
+                  <th className="py-2 pr-3 text-right">Média / Téc. / Dia</th>
+                  <th className="w-[160px] py-2 text-right">Carga relativa</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {cmTechStats.rows.map((r) => {
+                  const isCmSelected = cmFilters.includes(r.cm);
+                  const barPct =
+                    r.eventsPerTech !== null && cmTechStats.maxEventsPerTech > 0
+                      ? Math.max(4, Math.round((r.eventsPerTech / cmTechStats.maxEventsPerTech) * 100))
+                      : 0;
+
+                  return (
+                    <tr
+                      key={r.key}
+                      onClick={() => {
+                        if (availableCms.includes(r.cm)) {
+                          setCmFilters((prev) => toggleItem(prev, r.cm));
+                          setPage(1);
+                        }
+                      }}
+                      title={
+                        availableCms.includes(r.cm)
+                          ? `Clique para filtrar o CM ${r.cm}`
+                          : undefined
+                      }
+                      className={`transition-colors ${
+                        availableCms.includes(r.cm) ? 'cursor-pointer' : ''
+                      } ${
+                        isCmSelected
+                          ? 'bg-blue-50/70 dark:bg-blue-950/30'
+                          : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40'
+                      }`}
+                    >
+                      <td className="py-2 pr-3 font-medium text-slate-800 dark:text-slate-200">
+                        <span>{r.cm}</span>
+                        {r.uf && (
+                          <span className="ml-1.5 text-[11px] text-slate-400 dark:text-slate-500">
+                            · {r.uf}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 pr-3 text-right font-mono font-semibold tabular-nums text-slate-800 dark:text-slate-200">
+                        {r.eventsCount.toLocaleString('pt-BR')}
+                      </td>
+                      <td className="py-2 pr-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                        {r.techTotal > 0 ? (
+                          <>
+                            <span className="font-semibold text-slate-800 dark:text-slate-200">
+                              {r.techTotal}
+                            </span>
+                            <span className="ml-1 text-[11px] text-slate-400 dark:text-slate-500">
+                              ({r.techActive})
+                            </span>
+                          </>
+                        ) : (
+                          <span className="text-slate-400">Sem base</span>
+                        )}
+                      </td>
+                      <td className="py-2 pr-3 text-right font-mono font-bold tabular-nums text-blue-700 dark:text-blue-300">
+                        {r.eventsPerTech !== null ? formatAvgPtBr(r.eventsPerTech) : '—'}
+                      </td>
+                      <td className="py-2 pr-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                        {r.eventsPerActiveTech !== null ? formatAvgPtBr(r.eventsPerActiveTech) : '—'}
+                      </td>
+                      <td className="py-2 pr-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                        {r.eventsPerTechPerDay !== null
+                          ? r.eventsPerTechPerDay.toFixed(2).replace('.', ',')
+                          : '—'}
+                      </td>
+                      <td className="py-2">
+                        <div className="flex items-center justify-end gap-2">
+                          <div className="h-1.5 w-28 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                            {barPct > 0 && (
+                              <div
+                                className="h-full rounded-full bg-blue-600"
+                                style={{ width: `${barPct}%` }}
+                              />
+                            )}
+                          </div>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        <p className="mt-2.5 text-[11px] text-slate-400 dark:text-slate-500">
+          Cálculo: eventos registrados no CM dentro do recorte divididos pelos técnicos existentes
+          na planta daquele CM (base Equipes); clique em um CM para filtrar todo o painel.
+        </p>
+      </div>
+
+      {/* Geographic Map synced with all Incidentes análise filters */}
+      <BrazilGoogleMapCard
+        localities={locationBubbles}
+        equipes={equipes}
+        selectedUfs={ufFilters}
+        selectedLocalidades={municipioFilters}
+        selectedCms={cmFilters}
+        onSelectUf={(uf) => {
+          setUfFilters((prev) => toggleItem(prev, uf));
+          setSelectedHour(null);
+          setPage(1);
+        }}
+        onSelectLocalidade={(loc) => {
+          const targetNorm = normalizeMatchKey(loc);
+          const canonical =
+            availableMunicipios.find((m) => normalizeMatchKey(m) === targetNorm) || loc;
+          setMunicipioFilters((prev) => toggleItem(prev, canonical));
+          setSelectedHour(null);
+          setPage(1);
+        }}
+        onSelectCm={(cm) => {
+          const targetNorm = normalizeMatchKey(cm);
+          const canonical = availableCms.find((c) => normalizeMatchKey(c) === targetNorm);
+          if (!canonical) return;
+          setCmFilters((prev) => toggleItem(prev, canonical));
+          setSelectedHour(null);
+          setPage(1);
+        }}
+        onClearLocation={() => {
+          setUfFilters([]);
+          setCmFilters([]);
+          setMunicipioFilters([]);
+          setSelectedHour(null);
+          setPage(1);
+        }}
+      />
+
       {/* Breakdown & Events Opened Detail */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[205px_minmax(0,1fr)] xl:grid-cols-[220px_minmax(0,1fr)]">
         <div className="rounded-xl border border-slate-200/90 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:border-slate-800 dark:bg-slate-900">
@@ -1317,6 +2153,47 @@ export function IncidentesAnaliseTab({
               })}
             </div>
           )}
+
+          <div className="mt-4 border-t border-slate-100 pt-3.5 dark:border-slate-800">
+            <h4 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+              {selectedHour !== null
+                ? `Tipo de Alarme (${String(selectedHour).padStart(2, '0')}h)`
+                : 'Tipo de Alarme no período'}
+            </h4>
+            {topTiposAlarme.length === 0 ? (
+              <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+                Sem ocorrências para exibir.
+              </p>
+            ) : (
+              <div className="mt-3 space-y-2">
+                {topTiposAlarme.map((item) => {
+                  const maxAlm = topTiposAlarme[0].count || 1;
+                  const widthPct = Math.max(4, Math.round((item.count / maxAlm) * 100));
+                  return (
+                    <div key={item.name} className="space-y-1">
+                      <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                        <span
+                          className="truncate font-medium text-slate-700 dark:text-slate-200"
+                          title={item.name}
+                        >
+                          {item.name}
+                        </span>
+                        <span className="shrink-0 font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                          {item.count.toLocaleString('pt-BR')}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                        <div
+                          className="h-full rounded-full bg-indigo-500"
+                          style={{ width: `${widthPct}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="min-w-0 rounded-xl border border-slate-200/90 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)] sm:p-5 dark:border-slate-800 dark:bg-slate-900">
@@ -1407,9 +2284,9 @@ export function IncidentesAnaliseTab({
                       </td>
                       <td
                         className="truncate py-2 pr-2 font-mono tabular-nums text-slate-600 dark:text-slate-300"
-                        title={(row.dataAbertura || row.dataCriacao) || undefined}
+                        title={(row.dataCriacao || row.dataAbertura) || undefined}
                       >
-                        {row.dataAbertura || row.dataCriacao || '—'}
+                        {row.dataCriacao || row.dataAbertura || '—'}
                       </td>
                       <td className="truncate py-2 pr-1.5 font-medium text-slate-700 dark:text-slate-200">
                         {row.uf || '—'}

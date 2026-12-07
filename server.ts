@@ -49,7 +49,78 @@ const SOURCES: SourceDefinition[] = [
 ];
 
 const WORKSPACE_ROOT = process.cwd();
+const RUNTIME_SOURCES_DIR = path.resolve(WORKSPACE_ROOT, '.vco-runtime-sources');
+const ALLOWED_DATASET_KEYS = new Set<DatasetKey>(['equipes', 'incidentes', 'gmg']);
 const PORT = Number(process.env.PORT) || 3000;
+
+interface LatestSnapshotPayload {
+  key: DatasetKey;
+  fileName: string;
+  hash: string;
+  sourceType: 'local_file' | 'upload' | 'external_url';
+  externalUrl: string;
+  headers: string[];
+  rows: Record<string, unknown>[];
+  rowCount: number;
+  savedAtMs: number;
+}
+
+function isAllowedDatasetKey(value: string): value is DatasetKey {
+  return ALLOWED_DATASET_KEYS.has(value as DatasetKey);
+}
+
+function getRuntimeSnapshotPath(key: DatasetKey): string {
+  const resolved = path.resolve(RUNTIME_SOURCES_DIR, `${key}.json`);
+  if (!resolved.startsWith(RUNTIME_SOURCES_DIR + path.sep)) {
+    throw new Error('Caminho de snapshot inválido.');
+  }
+  return resolved;
+}
+
+function sanitizeSnapshotRow(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out: Record<string, unknown> = {};
+  const entries = Object.entries(raw as Record<string, unknown>);
+  for (let i = 0; i < entries.length && i < 80; i++) {
+    const [k, v] = entries[i];
+    if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    const safeKey = k.slice(0, 80);
+    if (v === null || v === undefined) {
+      out[safeKey] = '';
+    } else if (typeof v === 'number') {
+      out[safeKey] = Number.isFinite(v) ? v : 0;
+    } else if (typeof v === 'boolean') {
+      out[safeKey] = v;
+    } else if (typeof v === 'string') {
+      out[safeKey] = v.length > 2000 ? v.slice(0, 2000) : v;
+    } else {
+      out[safeKey] = String(v).slice(0, 500);
+    }
+  }
+  return out;
+}
+
+function readLatestSnapshot(key: DatasetKey): LatestSnapshotPayload | null {
+  try {
+    const filePath = getRuntimeSnapshotPath(key);
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as LatestSnapshotPayload;
+    if (!parsed || parsed.key !== key || !Array.isArray(parsed.rows)) return null;
+    return parsed;
+  } catch (err) {
+    console.warn(`Could not read latest snapshot for ${key}:`, err);
+    return null;
+  }
+}
+
+function writeLatestSnapshot(key: DatasetKey, payload: LatestSnapshotPayload): void {
+  fs.mkdirSync(RUNTIME_SOURCES_DIR, { recursive: true });
+  const targetPath = getRuntimeSnapshotPath(key);
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
+  fs.renameSync(tmpPath, targetPath);
+}
 
 function computeManifest(): Record<DatasetKey, SourceManifestItem> {
   const result = {} as Record<DatasetKey, SourceManifestItem>;
@@ -372,6 +443,117 @@ async function startServer() {
       contentBase64: buffer.toString('base64'),
     });
   });
+
+  app.get('/api/sources/latest', (_req: Request, res: Response) => {
+    const latest: Partial<Record<DatasetKey, LatestSnapshotPayload>> = {};
+    for (const src of SOURCES) {
+      const snap = readLatestSnapshot(src.key);
+      if (snap) {
+        latest[src.key] = snap;
+      }
+    }
+    res.json({ latest, serverTime: new Date().toISOString() });
+  });
+
+  app.post(
+    '/api/sources/latest/:datasetKey',
+    express.json({ limit: '50mb' }),
+    (req: Request, res: Response) => {
+      try {
+        const keyParam = String(req.params.datasetKey || '');
+        if (!isAllowedDatasetKey(keyParam)) {
+          res.status(400).json({ error: 'Base operacional inválida.' });
+          return;
+        }
+
+        const body = req.body as Record<string, unknown> | null;
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          res.status(400).json({ error: 'Payload inválido.' });
+          return;
+        }
+
+        const fileName = cleanInputField(body.fileName, 180) || `${keyParam}.csv`;
+        const hash = cleanInputField(body.hash, 128);
+        if (!hash) {
+          res.status(400).json({ error: 'Hash da base é obrigatório.' });
+          return;
+        }
+
+        const rawSourceType = cleanInputField(body.sourceType, 32);
+        const sourceType: LatestSnapshotPayload['sourceType'] =
+          rawSourceType === 'local_file' ||
+          rawSourceType === 'upload' ||
+          rawSourceType === 'external_url'
+            ? rawSourceType
+            : 'upload';
+        const externalUrl = cleanInputField(body.externalUrl, 500);
+
+        const rawHeaders = Array.isArray(body.headers) ? body.headers : [];
+        const headers = rawHeaders
+          .slice(0, 60)
+          .map((h) => cleanInputField(h, 120))
+          .filter(Boolean);
+
+        if (!Array.isArray(body.rows) || body.rows.length > 100_000) {
+          res.status(400).json({ error: 'Lista de registros inválida ou excede 100.000 linhas.' });
+          return;
+        }
+
+        const sanitizedRows: Record<string, unknown>[] = [];
+        for (const r of body.rows) {
+          const cleanRow = sanitizeSnapshotRow(r);
+          if (cleanRow) sanitizedRows.push(cleanRow);
+        }
+
+        const incomingSavedAtMs =
+          typeof body.savedAtMs === 'number' && Number.isFinite(body.savedAtMs) && body.savedAtMs > 0
+            ? body.savedAtMs
+            : Date.now();
+
+        const existing = readLatestSnapshot(keyParam);
+        if (existing && existing.savedAtMs > incomingSavedAtMs && existing.hash === hash) {
+          res.json({ ok: true, key: keyParam, savedAtMs: existing.savedAtMs });
+          return;
+        }
+
+        const payload: LatestSnapshotPayload = {
+          key: keyParam,
+          fileName,
+          hash,
+          sourceType,
+          externalUrl,
+          headers,
+          rows: sanitizedRows,
+          rowCount: sanitizedRows.length,
+          savedAtMs: incomingSavedAtMs,
+        };
+
+        writeLatestSnapshot(keyParam, payload);
+
+        const ssePayload = JSON.stringify({
+          type: 'latest_updated',
+          changedKeys: [keyParam],
+          hash,
+          savedAtMs: incomingSavedAtMs,
+          sources: currentManifest,
+          timestamp: Date.now(),
+        });
+        for (const client of sseClients) {
+          client.write(`event: manifest\ndata: ${ssePayload}\n\n`);
+        }
+
+        res.json({
+          ok: true,
+          key: keyParam,
+          rowCount: payload.rowCount,
+          savedAtMs: payload.savedAtMs,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Falha ao salvar última base no servidor.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
 
   app.get('/api/sources/stream', (req: Request, res: Response) => {
     res.setHeader('Content-Type', 'text/event-stream');

@@ -220,7 +220,7 @@ export function useIncidentesFilters(rows: IncidenteRecord[], resetKey: string) 
 
   const parsedRows = useMemo<ParsedRow[]>(() => {
     return rows.map((row, index) => {
-      const date = parseBrDateTime(row.dataAbertura || row.dataCriacao);
+      const date = parseBrDateTime(row.dataCriacao || row.dataAbertura || '');
       const dayStartMs = date
         ? new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
         : null;

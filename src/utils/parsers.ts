@@ -292,12 +292,21 @@ function formatExcelDateCell(d: Date): string {
 function formatExcelSerialParts(serial: number): string {
   const parsed = XLSX.SSF.parse_date_code(serial);
   if (!parsed || !parsed.y || !parsed.m || !parsed.d) return '';
-  const dd = String(parsed.d).padStart(2, '0');
-  const mm = String(parsed.m).padStart(2, '0');
-  const yyyy = String(parsed.y);
-  const hh = parsed.H || 0;
-  const min = parsed.M || 0;
-  const ss = Math.round(parsed.S || 0);
+  const dt = new Date(
+    parsed.y,
+    parsed.m - 1,
+    parsed.d,
+    parsed.H || 0,
+    parsed.M || 0,
+    Math.round(parsed.S || 0)
+  );
+  if (Number.isNaN(dt.getTime())) return '';
+  const dd = String(dt.getDate()).padStart(2, '0');
+  const mm = String(dt.getMonth() + 1).padStart(2, '0');
+  const yyyy = String(dt.getFullYear());
+  const hh = dt.getHours();
+  const min = dt.getMinutes();
+  const ss = dt.getSeconds();
   if (hh === 0 && min === 0 && ss === 0) {
     return `${dd}/${mm}/${yyyy}`;
   }
@@ -414,7 +423,7 @@ function findHeaderRowIndex(matrix: string[][], tokenGroups: string[][]): number
 
 function extractMatrixFromBytes(key: DatasetKey, bytes: Uint8Array): string[][] {
   if (isBinarySpreadsheet(bytes)) {
-    const workbook = XLSX.read(bytes, { type: 'array', cellDates: true, cellNF: true });
+    const workbook = XLSX.read(bytes, { type: 'array', cellDates: false, cellNF: true });
     const tokenGroups = EXPECTED_TOKEN_GROUPS_BY_KEY[key];
     let bestMatrix: string[][] = [];
     let bestRank = -Infinity;
@@ -637,7 +646,9 @@ export function parseDatasetBytes<K extends DatasetKey>(
         'DT CRIACAO',
         'DATA/HORA CRIACAO',
         'DATA HORA CRIACAO',
-        'DT HORA CRIACAO'
+        'DT HORA CRIACAO',
+        'DATA CRIACAO EVENTO',
+        'DATA DE CRIACAO DO EVENTO'
       );
       const dataCriacao = dataCriacaoRaw || dataAberturaExplicita;
       const dataAbertura = dataAberturaExplicita && dataAberturaExplicita !== dataCriacao ? dataAberturaExplicita : '';
