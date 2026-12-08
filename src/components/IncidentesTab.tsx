@@ -32,7 +32,14 @@ import type {
   IncidenteRecord,
 } from '../types/operations';
 import { exportRowsToCsv } from '../utils/parsers';
+import {
+  buildCmEquipeIndex,
+  classifyEquipeStatus,
+  DEFAULT_EQUIPE_STATUS_FILTERS,
+  type EquipeStatusCategory,
+} from '../utils/equipeStatus';
 import { BrazilGoogleMapCard } from './BrazilGoogleMapCard';
+import { EquipeStatusFilterBar } from './EquipeStatusFilterBar';
 import { FailureAnalysisResultPanel } from './FailureAnalysisResultPanel';
 import {
   DonutDistributionChart,
@@ -119,6 +126,82 @@ export function IncidentesTab({
     clearAllFilters,
   } = filters;
   // Active filter state & derived facets are provided via filters prop from useIncidentesFilters
+  const [equipeStatusFilters, setEquipeStatusFilters] = useState<EquipeStatusCategory[]>(
+    DEFAULT_EQUIPE_STATUS_FILTERS
+  );
+
+  const equipeStatusCounts = useMemo(() => {
+    const selectedUfSet = new Set(ufFilters.map((u) => u.trim().toUpperCase()));
+    const counts: Record<EquipeStatusCategory, number> = {
+      ATIVO: 0,
+      ATESTADO: 0,
+      A_CONTRATAR: 0,
+      NOVA_VAGA: 0,
+    };
+    for (const eq of equipes) {
+      const uf = (eq.uf || '').trim().toUpperCase();
+      if (selectedUfSet.size > 0 && uf && !selectedUfSet.has(uf)) continue;
+      const cat = classifyEquipeStatus(eq);
+      if (cat !== 'INATIVO') counts[cat] += 1;
+    }
+    return counts;
+  }, [equipes, ufFilters]);
+
+  const cmEquipeChartStats = useMemo(() => {
+    const selectedUfSet = new Set(ufFilters.map((u) => u.trim().toUpperCase()));
+    const { buckets, resolveBucket } = buildCmEquipeIndex(
+      equipes,
+      selectedUfSet,
+      equipeStatusFilters
+    );
+
+    const eventsByCmKey = new Map<string, number>();
+    for (const item of filteredItems) {
+      const cmRaw = (item.row.cm || '').trim();
+      if (!cmRaw) continue;
+      const bucket = resolveBucket(cmRaw);
+      const key = bucket ? bucket.key : cmRaw.toUpperCase();
+      eventsByCmKey.set(key, (eventsByCmKey.get(key) || 0) + 1);
+    }
+
+    const cmFilterSet = new Set(cmFilters.map((c) => c.trim().toUpperCase()));
+    const rowsList = buckets
+      .filter((b) => {
+        if (cmFilterSet.size === 0) return true;
+        return cmFilterSet.has(b.label.toUpperCase()) || cmFilterSet.has(b.key);
+      })
+      .map((b) => ({
+        key: b.key,
+        cm: b.label,
+        uf: b.uf,
+        ativo: b.ativoCount,
+        atestado: b.atestadoCount,
+        aContratar: b.aContratarCount,
+        novaVaga: b.novaVagaCount,
+        personnel: b.selectedPersonnelCount,
+        vacancies: b.selectedVacancyCount,
+        totalSelected: b.selectedTotalCount,
+        eventsCount: eventsByCmKey.get(b.key) || 0,
+      }))
+      .filter((r) => r.totalSelected > 0)
+      .sort(
+        (a, b) =>
+          b.totalSelected - a.totalSelected ||
+          b.eventsCount - a.eventsCount ||
+          a.cm.localeCompare(b.cm, 'pt-BR')
+      );
+
+    const maxTeamCount = Math.max(1, ...rowsList.map((r) => r.totalSelected));
+    const totalPersonnel = rowsList.reduce((acc, r) => acc + r.personnel, 0);
+    const totalVacancies = rowsList.reduce((acc, r) => acc + r.vacancies, 0);
+
+    return {
+      rows: rowsList,
+      maxTeamCount,
+      totalPersonnel,
+      totalVacancies,
+    };
+  }, [equipes, ufFilters, cmFilters, equipeStatusFilters, filteredItems]);
 
   // KPIs
   const kpis = useMemo(() => {
@@ -1330,6 +1413,8 @@ export function IncidentesTab({
             selectedUfs={ufFilters}
             selectedLocalidades={localidadeChips}
             selectedCms={cmFilters}
+            selectedEquipeStatuses={equipeStatusFilters}
+            onChangeEquipeStatuses={setEquipeStatusFilters}
             onSelectUf={(uf) => {
               setUfFilters((prev) => toggleItem(prev, uf));
               setPage(1);
@@ -1352,6 +1437,122 @@ export function IncidentesTab({
           />
         </div>
       </div>
+
+      {/* Section 4b: Equipes por CM · Efetivo (Azul) vs Vagas (Roxo) */}
+      {equipes.length > 0 && (
+        <div className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:border-slate-800 dark:bg-slate-900">
+          <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <p className="text-[11px] font-semibold uppercase tracking-[0.06em] text-slate-500 dark:text-slate-400">
+                Capacidade por CM · Equipes &amp; Vagas
+              </p>
+              <h3 className="mt-0.5 font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                Distribuição de equipes por status e CM
+              </h3>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-mono font-semibold tabular-nums text-blue-700 dark:text-blue-400">
+                <span className="h-2.5 w-2.5 rounded-xs bg-blue-700" />
+                {cmEquipeChartStats.totalPersonnel} ativos/atestado
+              </span>
+              <span className="inline-flex items-center gap-1.5 font-mono font-semibold tabular-nums text-violet-700 dark:text-violet-400">
+                <span className="h-2.5 w-2.5 rounded-xs bg-violet-700" />
+                {cmEquipeChartStats.totalVacancies} vagas
+              </span>
+            </div>
+          </div>
+
+          <div className="mb-4 rounded-lg border border-slate-100 bg-slate-50/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/60">
+            <EquipeStatusFilterBar
+              compact
+              selected={equipeStatusFilters}
+              onChange={setEquipeStatusFilters}
+              counts={equipeStatusCounts}
+            />
+          </div>
+
+          {cmEquipeChartStats.rows.length === 0 ? (
+            <p className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+              Nenhuma equipe encontrada para os status e filtros selecionados.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3">
+              {cmEquipeChartStats.rows.map((r) => {
+                const isSelected = cmFilters.includes(r.cm);
+                const persPct =
+                  cmEquipeChartStats.maxTeamCount > 0
+                    ? (r.personnel / cmEquipeChartStats.maxTeamCount) * 100
+                    : 0;
+                const vacPct =
+                  cmEquipeChartStats.maxTeamCount > 0
+                    ? (r.vacancies / cmEquipeChartStats.maxTeamCount) * 100
+                    : 0;
+
+                return (
+                  <button
+                    key={r.key}
+                    type="button"
+                    onClick={() => {
+                      setCmFilters((prev) => toggleItem(prev, r.cm));
+                      setPage(1);
+                    }}
+                    className={`rounded-lg border p-3 text-left transition-colors ${
+                      isSelected
+                        ? 'border-blue-500 bg-blue-50/60 dark:border-blue-500 dark:bg-blue-950/30'
+                        : 'border-slate-200/80 bg-white hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950/50 dark:hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        {r.cm}
+                        {r.uf ? ` · ${r.uf}` : ''}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {r.personnel > 0 && (
+                          <span className="rounded bg-blue-700 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums text-white">
+                            {r.personnel}
+                          </span>
+                        )}
+                        {r.vacancies > 0 && (
+                          <span className="rounded bg-violet-700 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums text-white">
+                            +{r.vacancies}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="mt-2 flex h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                      {persPct > 0 && (
+                        <div
+                          className="h-full bg-blue-700"
+                          style={{ width: `${persPct}%` }}
+                          title={`Ativos/Atestado: ${r.personnel}`}
+                        />
+                      )}
+                      {vacPct > 0 && (
+                        <div
+                          className="h-full bg-violet-700"
+                          style={{ width: `${vacPct}%` }}
+                          title={`Vagas: ${r.vacancies}`}
+                        />
+                      )}
+                    </div>
+
+                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] tabular-nums text-slate-500 dark:text-slate-400">
+                      <span>
+                        {r.ativo} atv · {r.atestado} atest · {r.aContratar} contr · {r.novaVaga} nova
+                      </span>
+                      <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
+                        {r.eventsCount} ev.
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Section 5: Indicações de Manutenções Preventivas por Tipo de Falha */}
       <PreventiveMaintenanceSection

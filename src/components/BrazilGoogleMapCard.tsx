@@ -22,6 +22,7 @@ import {
   Navigation,
   Plus,
   RotateCcw,
+  UserPlus,
   Users,
 } from 'lucide-react';
 import {
@@ -31,6 +32,13 @@ import {
   normalizeGeoName,
 } from '../data/brazilGeo';
 import type { EquipeRecord } from '../types/operations';
+import {
+  classifyEquipeStatus,
+  DEFAULT_EQUIPE_STATUS_FILTERS,
+  normalizeEquipeMatchKey,
+  type EquipeStatusCategory,
+} from '../utils/equipeStatus';
+import { EquipeStatusFilterBar } from './EquipeStatusFilterBar';
 import type { GeoBubbleItem } from './VolumetriaCharts';
 
 interface MappedGeoCity extends GeoBubbleItem {
@@ -44,10 +52,13 @@ export interface MappedCmMarker {
   key: string;
   cm: string;
   uf: string;
-  existingCount: number;
-  activeCount: number;
-  awayCount: number;
-  openVacanciesCount: number;
+  personnelCount: number;
+  vacancyCount: number;
+  totalSelectedCount: number;
+  ativoCount: number;
+  atestadoCount: number;
+  aContratarCount: number;
+  novaVagaCount: number;
   cities: Array<{ name: string; count: number }>;
   x: number;
   y: number;
@@ -69,47 +80,9 @@ function svgCoordToLatLng(x: number, y: number): { lat: number; lng: number } {
   };
 }
 
-function cleanGeoText(raw: string | undefined): string {
-  return (raw || '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toUpperCase()
-    .replace(/[^A-Z0-9 ]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function isEquipeVacancy(row: EquipeRecord): boolean {
-  const idFunc = row.idFunc || row.idTel || '';
-  const func = row.funcionario || row.tecnico || '';
-  const fields = `${cleanGeoText(idFunc)} ${cleanGeoText(func)} ${cleanGeoText(row.situacao)}`;
-  return (
-    fields.includes('CONTRATAR') ||
-    fields.includes('VAGA') ||
-    fields.includes('REPOR') ||
-    fields.includes('EM ABERTO')
-  );
-}
-
-function isEquipeInactive(row: EquipeRecord): boolean {
-  const sit = cleanGeoText(row.situacao);
-  return sit.includes('INATIV') || sit.includes('DESLIGAD') || sit.includes('DEMITID');
-}
-
-function isEquipeAway(row: EquipeRecord): boolean {
-  const func = row.funcionario || row.tecnico || '';
-  const fields = `${cleanGeoText(func)} ${cleanGeoText(row.situacao)}`;
-  return (
-    fields.includes('AFASTAD') ||
-    fields.includes('ATESTAD') ||
-    fields.includes('LICENC') ||
-    fields.includes('FERIAS')
-  );
-}
-
 function extractCmCandidates(cmRaw: string): string[] {
   const candidates: string[] = [];
-  const full = cleanGeoText(cmRaw);
+  const full = normalizeEquipeMatchKey(cmRaw);
   if (full) candidates.push(full);
 
   const stripped = full
@@ -120,7 +93,7 @@ function extractCmCandidates(cmRaw: string): string[] {
   }
 
   for (const part of cmRaw.split(/[-/|]/)) {
-    const cleaned = cleanGeoText(part).replace(/^(CM|BASE|POLO)\s+/, '').trim();
+    const cleaned = normalizeEquipeMatchKey(part).replace(/^(CM|BASE|POLO)\s+/, '').trim();
     if (cleaned && cleaned.length >= 3 && !candidates.includes(cleaned)) {
       candidates.push(cleaned);
     }
@@ -129,7 +102,11 @@ function extractCmCandidates(cmRaw: string): string[] {
   return candidates;
 }
 
-function buildCmMarkers(equipes: EquipeRecord[], selectedUfSet: Set<string>): MappedCmMarker[] {
+function buildCmMarkers(
+  equipes: EquipeRecord[],
+  selectedUfSet: Set<string>,
+  selectedStatuses: EquipeStatusCategory[]
+): MappedCmMarker[] {
   interface Accum {
     key: string;
     labelCounts: Map<string, number>;
@@ -138,17 +115,20 @@ function buildCmMarkers(equipes: EquipeRecord[], selectedUfSet: Set<string>): Ma
     cityCoordSumX: number;
     cityCoordSumY: number;
     cityCoordWeight: number;
-    existingCount: number;
-    activeCount: number;
-    awayCount: number;
-    openVacanciesCount: number;
+    personnelCount: number;
+    vacancyCount: number;
+    ativoCount: number;
+    atestadoCount: number;
+    aContratarCount: number;
+    novaVagaCount: number;
   }
 
+  const statusSet = new Set(selectedStatuses);
   const groups = new Map<string, Accum>();
 
   for (const row of equipes) {
     const cmRaw = (row.cm || row.macroarea || '').trim();
-    const cmNorm = cleanGeoText(cmRaw);
+    const cmNorm = normalizeEquipeMatchKey(cmRaw);
     if (!cmNorm || cmNorm === 'SEM CM' || cmNorm === 'NAO INFORMADO' || cmNorm === 'N A') {
       continue;
     }
@@ -157,6 +137,9 @@ function buildCmMarkers(equipes: EquipeRecord[], selectedUfSet: Set<string>): Ma
     if (selectedUfSet.size > 0 && uf && !selectedUfSet.has(uf)) {
       continue;
     }
+
+    const category = classifyEquipeStatus(row);
+    if (category === 'INATIVO') continue;
 
     let acc = groups.get(cmNorm);
     if (!acc) {
@@ -168,10 +151,12 @@ function buildCmMarkers(equipes: EquipeRecord[], selectedUfSet: Set<string>): Ma
         cityCoordSumX: 0,
         cityCoordSumY: 0,
         cityCoordWeight: 0,
-        existingCount: 0,
-        activeCount: 0,
-        awayCount: 0,
-        openVacanciesCount: 0,
+        personnelCount: 0,
+        vacancyCount: 0,
+        ativoCount: 0,
+        atestadoCount: 0,
+        aContratarCount: 0,
+        novaVagaCount: 0,
       };
       groups.set(cmNorm, acc);
     }
@@ -181,46 +166,34 @@ function buildCmMarkers(equipes: EquipeRecord[], selectedUfSet: Set<string>): Ma
       acc.ufCounts.set(uf, (acc.ufCounts.get(uf) || 0) + 1);
     }
 
-    const vacancy = isEquipeVacancy(row);
-    const inactive = isEquipeInactive(row);
-    const away = !vacancy && !inactive && isEquipeAway(row);
+    if (category === 'ATIVO') acc.ativoCount += 1;
+    else if (category === 'ATESTADO') acc.atestadoCount += 1;
+    else if (category === 'A_CONTRATAR') acc.aContratarCount += 1;
+    else if (category === 'NOVA_VAGA') acc.novaVagaCount += 1;
 
-    if (vacancy) {
-      acc.openVacanciesCount += 1;
-    } else if (!inactive) {
-      acc.existingCount += 1;
-      if (away) {
-        acc.awayCount += 1;
-      } else {
-        acc.activeCount += 1;
+    const cityRaw = (row.cidadeAtuacao || '').trim();
+    const cityNorm = normalizeEquipeMatchKey(cityRaw);
+    if (cityNorm) {
+      const pt =
+        (uf ? BRAZIL_CITY_COORDS[`${uf}|${cityNorm}`] : undefined) ||
+        (uf ? BRAZIL_CITY_COORDS[`${uf}|${normalizeGeoName(cityRaw)}`] : undefined);
+      if (pt) {
+        acc.cityCoordSumX += pt[0];
+        acc.cityCoordSumY += pt[1];
+        acc.cityCoordWeight += 1;
       }
+    }
 
-      const cityRaw = (row.cidadeAtuacao || '').trim();
-      const cityNorm = cleanGeoText(cityRaw);
+    if (statusSet.has(category)) {
+      if (category === 'A_CONTRATAR' || category === 'NOVA_VAGA') {
+        acc.vacancyCount += 1;
+      } else {
+        acc.personnelCount += 1;
+      }
       if (cityNorm) {
         const cityEntry = acc.cityMap.get(cityNorm) || { label: cityRaw, count: 0 };
         cityEntry.count += 1;
         acc.cityMap.set(cityNorm, cityEntry);
-
-        const pt =
-          (uf ? BRAZIL_CITY_COORDS[`${uf}|${cityNorm}`] : undefined) ||
-          (uf ? BRAZIL_CITY_COORDS[`${uf}|${normalizeGeoName(cityRaw)}`] : undefined);
-        if (pt) {
-          acc.cityCoordSumX += pt[0];
-          acc.cityCoordSumY += pt[1];
-          acc.cityCoordWeight += 1;
-        }
-      }
-    } else if (acc.cityCoordWeight === 0) {
-      const cityRaw = (row.cidadeAtuacao || '').trim();
-      const cityNorm = cleanGeoText(cityRaw);
-      if (cityNorm && uf) {
-        const pt = BRAZIL_CITY_COORDS[`${uf}|${cityNorm}`];
-        if (pt) {
-          acc.cityCoordSumX += pt[0];
-          acc.cityCoordSumY += pt[1];
-          acc.cityCoordWeight += 1;
-        }
       }
     }
   }
@@ -228,6 +201,9 @@ function buildCmMarkers(equipes: EquipeRecord[], selectedUfSet: Set<string>): Ma
   const rawMarkers: MappedCmMarker[] = [];
 
   for (const acc of groups.values()) {
+    const totalSelectedCount = acc.personnelCount + acc.vacancyCount;
+    if (totalSelectedCount === 0) continue;
+
     const displayLabel =
       Array.from(acc.labelCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] || acc.key;
     const sortedUfs = Array.from(acc.ufCounts.entries())
@@ -272,10 +248,13 @@ function buildCmMarkers(equipes: EquipeRecord[], selectedUfSet: Set<string>): Ma
       key: acc.key,
       cm: displayLabel,
       uf: primaryUf,
-      existingCount: acc.existingCount,
-      activeCount: acc.activeCount,
-      awayCount: acc.awayCount,
-      openVacanciesCount: acc.openVacanciesCount,
+      personnelCount: acc.personnelCount,
+      vacancyCount: acc.vacancyCount,
+      totalSelectedCount,
+      ativoCount: acc.ativoCount,
+      atestadoCount: acc.atestadoCount,
+      aContratarCount: acc.aContratarCount,
+      novaVagaCount: acc.novaVagaCount,
       cities,
       x: resolvedPt[0],
       y: resolvedPt[1],
@@ -287,7 +266,7 @@ function buildCmMarkers(equipes: EquipeRecord[], selectedUfSet: Set<string>): Ma
   // Spread identical coordinates gently so overlapping CMs stay clickable
   const coordBuckets = new Map<string, number>();
   return rawMarkers
-    .sort((a, b) => b.existingCount - a.existingCount || a.cm.localeCompare(b.cm, 'pt-BR'))
+    .sort((a, b) => b.totalSelectedCount - a.totalSelectedCount || a.cm.localeCompare(b.cm, 'pt-BR'))
     .map((m) => {
       const coordKey = `${m.x.toFixed(1)}|${m.y.toFixed(1)}`;
       const seen = coordBuckets.get(coordKey) || 0;
@@ -401,13 +380,20 @@ function AdvancedCmMarker({
   onSelect: (cmItem: MappedCmMarker, marker: google.maps.marker.AdvancedMarkerElement) => void;
 }) {
   const [markerRef, marker] = useAdvancedMarkerRef();
+  const hasPersonnel = cmItem.personnelCount > 0;
+  const hasVacancies = cmItem.vacancyCount > 0;
+  const primaryTipColor = isSelected
+    ? '#fbbf24'
+    : hasPersonnel
+      ? '#1d4ed8'
+      : '#7c3aed';
 
   return (
     <AdvancedMarker
       ref={markerRef}
       position={{ lat: cmItem.lat, lng: cmItem.lng }}
       zIndex={zIndex}
-      title={`${cmItem.cm}${cmItem.uf ? ` (${cmItem.uf})` : ''}: ${cmItem.existingCount.toLocaleString('pt-BR')} técnicos existentes na planta`}
+      title={`${cmItem.cm}${cmItem.uf ? ` (${cmItem.uf})` : ''}: ${cmItem.personnelCount} técnicos · ${cmItem.vacancyCount} vagas`}
       onClick={() => {
         if (marker) {
           onSelect(cmItem, marker);
@@ -424,19 +410,41 @@ function AdvancedCmMarker({
         }}
       >
         <div
-          className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-white"
+          className="flex items-stretch overflow-hidden rounded-md text-white"
           style={{
-            backgroundColor: isSelected ? '#1e3a8a' : '#1d4ed8',
             border: isSelected ? '2px solid #fbbf24' : '1.5px solid #ffffff',
             boxShadow: isSelected
               ? '0 0 0 3px rgba(37, 99, 235, 0.35), 0 4px 10px rgba(15, 23, 42, 0.4)'
               : '0 2px 6px rgba(15, 23, 42, 0.35)',
           }}
         >
-          <Users className="h-3 w-3 shrink-0 text-blue-100" />
-          <span className="font-mono text-[10px] font-bold leading-none tabular-nums">
-            {cmItem.existingCount}
-          </span>
+          {hasPersonnel && (
+            <div
+              className="flex items-center gap-1 px-1.5 py-0.5"
+              style={{
+                backgroundColor: isSelected ? '#1e3a8a' : '#1d4ed8',
+              }}
+            >
+              <Users className="h-3 w-3 shrink-0 text-blue-100" />
+              <span className="font-mono text-[10px] font-bold leading-none tabular-nums">
+                {cmItem.personnelCount}
+              </span>
+            </div>
+          )}
+          {hasVacancies && (
+            <div
+              className="flex items-center gap-0.5 px-1.5 py-0.5"
+              style={{
+                backgroundColor: isSelected ? '#5b21b6' : '#7c3aed',
+                borderLeft: hasPersonnel ? '1px solid rgba(255,255,255,0.65)' : undefined,
+              }}
+            >
+              <UserPlus className="h-2.5 w-2.5 shrink-0 text-violet-100" />
+              <span className="font-mono text-[10px] font-bold leading-none tabular-nums">
+                {cmItem.vacancyCount}
+              </span>
+            </div>
+          )}
         </div>
         <div
           style={{
@@ -444,7 +452,7 @@ function AdvancedCmMarker({
             height: 0,
             borderLeft: '4px solid transparent',
             borderRight: '4px solid transparent',
-            borderTop: isSelected ? '5px solid #fbbf24' : '5px solid #1d4ed8',
+            borderTop: `5px solid ${primaryTipColor}`,
           }}
         />
       </div>
@@ -762,20 +770,22 @@ function InteractiveGoogleMapInner({
                     {activeInfo.cmItem.uf ? ` (${activeInfo.cmItem.uf})` : ''}
                   </span>
                 </div>
-                <p className="mt-1 font-mono text-xs font-bold text-blue-900">
-                  {activeInfo.cmItem.existingCount.toLocaleString('pt-BR')}{' '}
-                  {activeInfo.cmItem.existingCount === 1
-                    ? 'técnico existente na planta'
-                    : 'técnicos existentes na planta'}
-                </p>
-                <p className="mt-0.5 text-[11px] text-slate-600">
-                  {activeInfo.cmItem.activeCount.toLocaleString('pt-BR')} ativos
-                  {activeInfo.cmItem.awayCount > 0
-                    ? ` · ${activeInfo.cmItem.awayCount} afast./férias`
-                    : ''}
-                  {activeInfo.cmItem.openVacanciesCount > 0
-                    ? ` · ${activeInfo.cmItem.openVacanciesCount} a contratar`
-                    : ''}
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  <span className="inline-flex items-center gap-1 rounded bg-blue-700 px-1.5 py-0.5 font-mono text-[11px] font-bold text-white">
+                    <Users className="h-3 w-3" />
+                    {activeInfo.cmItem.personnelCount.toLocaleString('pt-BR')} ativos/afast.
+                  </span>
+                  {activeInfo.cmItem.vacancyCount > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded bg-violet-700 px-1.5 py-0.5 font-mono text-[11px] font-bold text-white">
+                      <UserPlus className="h-3 w-3" />
+                      {activeInfo.cmItem.vacancyCount.toLocaleString('pt-BR')} vagas
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 text-[11px] text-slate-600">
+                  {activeInfo.cmItem.ativoCount} ativos · {activeInfo.cmItem.atestadoCount} atestado ·{' '}
+                  {activeInfo.cmItem.aContratarCount} a contratar ·{' '}
+                  {activeInfo.cmItem.novaVagaCount} nova vaga
                 </p>
                 {activeInfo.cmItem.cities.length > 0 && (
                   <p className="mt-1 text-[11px] text-slate-500">
@@ -1261,9 +1271,15 @@ function SvgFallbackMap({
         {cmMarkers.map((cmItem) => {
           const isSelected = selectedCmNormSet.has(cmItem.key);
           const hasCmFilter = selectedCmNormSet.size > 0;
-          const digits = String(cmItem.existingCount).length;
-          const badgeW = Math.max(15, 9 + digits * 5);
+          const hasPersonnel = cmItem.personnelCount > 0;
+          const hasVacancies = cmItem.vacancyCount > 0;
+          const pDigits = String(cmItem.personnelCount).length;
+          const vDigits = String(cmItem.vacancyCount).length;
           const badgeH = 12;
+          const persW = hasPersonnel ? Math.max(13, 7 + pDigits * 4.8) : 0;
+          const vacW = hasVacancies ? Math.max(14, 9 + vDigits * 4.8) : 0;
+          const totalW = persW + vacW;
+          const tipColor = isSelected ? '#fbbf24' : hasPersonnel ? '#1d4ed8' : '#7c3aed';
 
           return (
             <g
@@ -1281,33 +1297,80 @@ function SvgFallbackMap({
               }}
             >
               <title>
-                {`CM ${cmItem.cm}${cmItem.uf ? ` (${cmItem.uf})` : ''}: ${cmItem.existingCount} técnicos existentes na planta`}
+                {`CM ${cmItem.cm}${cmItem.uf ? ` (${cmItem.uf})` : ''}: ${cmItem.personnelCount} ativos/atestado · ${cmItem.vacancyCount} vagas`}
               </title>
-              <polygon
-                points="-3.5,-4.5 3.5,-4.5 0,0"
-                fill={isSelected ? '#fbbf24' : '#1d4ed8'}
-              />
+              <polygon points="-3.5,-4.5 3.5,-4.5 0,0" fill={tipColor} />
+
+              {hasPersonnel && (
+                <>
+                  <rect
+                    x={-totalW / 2}
+                    y={-4 - badgeH}
+                    width={persW}
+                    height={badgeH}
+                    rx={hasVacancies ? 0 : 2.5}
+                    fill={isSelected ? '#1e3a8a' : '#1d4ed8'}
+                  />
+                  <text
+                    x={-totalW / 2 + persW / 2}
+                    y={-4 - badgeH / 2 + 2.6}
+                    textAnchor="middle"
+                    fill="#ffffff"
+                    fontSize="7.2"
+                    fontWeight="700"
+                    fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                  >
+                    {cmItem.personnelCount}
+                  </text>
+                </>
+              )}
+
+              {hasVacancies && (
+                <>
+                  <rect
+                    x={-totalW / 2 + persW}
+                    y={-4 - badgeH}
+                    width={vacW}
+                    height={badgeH}
+                    rx={hasPersonnel ? 0 : 2.5}
+                    fill={isSelected ? '#5b21b6' : '#7c3aed'}
+                  />
+                  <text
+                    x={-totalW / 2 + persW + vacW / 2}
+                    y={-4 - badgeH / 2 + 2.6}
+                    textAnchor="middle"
+                    fill="#ffffff"
+                    fontSize="7.0"
+                    fontWeight="700"
+                    fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                  >
+                    {`+${cmItem.vacancyCount}`}
+                  </text>
+                </>
+              )}
+
+              {hasPersonnel && hasVacancies && (
+                <line
+                  x1={-totalW / 2 + persW}
+                  y1={-4 - badgeH + 1}
+                  x2={-totalW / 2 + persW}
+                  y2={-5}
+                  stroke="#ffffff"
+                  strokeOpacity={0.75}
+                  strokeWidth={0.7}
+                />
+              )}
+
               <rect
-                x={-badgeW / 2}
+                x={-totalW / 2}
                 y={-4 - badgeH}
-                width={badgeW}
+                width={totalW}
                 height={badgeH}
                 rx={2.5}
-                fill={isSelected ? '#1e3a8a' : '#1d4ed8'}
+                fill="none"
                 stroke={isSelected ? '#fbbf24' : '#ffffff'}
                 strokeWidth={isSelected ? 1.3 : 0.9}
               />
-              <text
-                x={0}
-                y={-4 - badgeH / 2 + 2.6}
-                textAnchor="middle"
-                fill="#ffffff"
-                fontSize="7.2"
-                fontWeight="700"
-                fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-              >
-                {cmItem.existingCount}
-              </text>
             </g>
           );
         })}
@@ -1385,18 +1448,21 @@ function SvgFallbackMap({
               </button>
             )}
           </div>
-          <div className="mt-1 font-mono font-bold tabular-nums text-blue-800 dark:text-blue-300">
-            {displayedCm.existingCount.toLocaleString('pt-BR')}{' '}
-            {displayedCm.existingCount === 1
-              ? 'técnico existente na planta'
-              : 'técnicos existentes na planta'}
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+            <span className="inline-flex items-center gap-1 rounded bg-blue-700 px-1.5 py-0.5 font-mono text-[11px] font-bold text-white">
+              <Users className="h-3 w-3" />
+              {displayedCm.personnelCount.toLocaleString('pt-BR')} ativos
+            </span>
+            {displayedCm.vacancyCount > 0 && (
+              <span className="inline-flex items-center gap-1 rounded bg-violet-700 px-1.5 py-0.5 font-mono text-[11px] font-bold text-white">
+                <UserPlus className="h-3 w-3" />
+                {displayedCm.vacancyCount.toLocaleString('pt-BR')} vagas
+              </span>
+            )}
           </div>
-          <div className="mt-0.5 text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
-            {displayedCm.activeCount} ativos
-            {displayedCm.awayCount > 0 ? ` · ${displayedCm.awayCount} afast./férias` : ''}
-            {displayedCm.openVacanciesCount > 0
-              ? ` · ${displayedCm.openVacanciesCount} a contratar`
-              : ''}
+          <div className="mt-1 text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+            {displayedCm.ativoCount} ativos · {displayedCm.atestadoCount} atestado ·{' '}
+            {displayedCm.aContratarCount} a contratar · {displayedCm.novaVagaCount} nova vaga
           </div>
           {pinnedCm && onSelectCm && (
             <button
@@ -1430,6 +1496,8 @@ export function BrazilGoogleMapCard({
   selectedUfs,
   selectedLocalidades,
   selectedCms = [],
+  selectedEquipeStatuses,
+  onChangeEquipeStatuses,
   onSelectUf,
   onSelectLocalidade,
   onSelectCm,
@@ -1440,6 +1508,8 @@ export function BrazilGoogleMapCard({
   selectedUfs: string[];
   selectedLocalidades: string[];
   selectedCms?: string[];
+  selectedEquipeStatuses?: EquipeStatusCategory[];
+  onChangeEquipeStatuses?: (next: EquipeStatusCategory[]) => void;
   onSelectUf: (uf: string) => void;
   onSelectLocalidade: (localidade: string) => void;
   onSelectCm?: (cm: string) => void;
@@ -1451,6 +1521,12 @@ export function BrazilGoogleMapCard({
   const [focusMode, setFocusMode] = useState<'br' | 'active'>('br');
   const [focusVersion, setFocusVersion] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [internalEquipeStatuses, setInternalEquipeStatuses] = useState<EquipeStatusCategory[]>(
+    DEFAULT_EQUIPE_STATUS_FILTERS
+  );
+
+  const activeEquipeStatuses = selectedEquipeStatuses ?? internalEquipeStatuses;
+  const handleEquipeStatusesChange = onChangeEquipeStatuses ?? setInternalEquipeStatuses;
 
   useEffect(() => {
     if (!isFullscreen) return;
@@ -1496,13 +1572,31 @@ export function BrazilGoogleMapCard({
     [selectedLocalidades]
   );
   const selectedCmNormSet = useMemo(
-    () => new Set(selectedCms.map((c) => cleanGeoText(c))),
+    () => new Set(selectedCms.map((c) => normalizeEquipeMatchKey(c))),
     [selectedCms]
   );
 
+  const equipeStatusCounts = useMemo(() => {
+    const counts: Record<EquipeStatusCategory, number> = {
+      ATIVO: 0,
+      ATESTADO: 0,
+      A_CONTRATAR: 0,
+      NOVA_VAGA: 0,
+    };
+    for (const row of equipes) {
+      const uf = (row.uf || '').trim().toUpperCase();
+      if (selectedUfSet.size > 0 && uf && !selectedUfSet.has(uf)) continue;
+      const cat = classifyEquipeStatus(row);
+      if (cat !== 'INATIVO') {
+        counts[cat] += 1;
+      }
+    }
+    return counts;
+  }, [equipes, selectedUfSet]);
+
   const cmMarkers = useMemo(
-    () => buildCmMarkers(equipes, selectedUfSet),
-    [equipes, selectedUfSet]
+    () => buildCmMarkers(equipes, selectedUfSet, activeEquipeStatuses),
+    [equipes, selectedUfSet, activeEquipeStatuses]
   );
 
   const { matched, unmatchedCount, unmatchedCities, activeUfs, maxBubble } = useMemo(() => {
@@ -1542,7 +1636,8 @@ export function BrazilGoogleMapCard({
   }, [localities, cmMarkers]);
 
   const totalMatchedFailures = matched.reduce((acc, m) => acc + m.count, 0);
-  const totalPlantTechnicians = cmMarkers.reduce((acc, m) => acc + m.existingCount, 0);
+  const totalPlantTechnicians = cmMarkers.reduce((acc, m) => acc + m.personnelCount, 0);
+  const totalVacancies = cmMarkers.reduce((acc, m) => acc + m.vacancyCount, 0);
 
   const fallbackNode = (
     <SvgFallbackMap
@@ -1658,15 +1753,36 @@ export function BrazilGoogleMapCard({
             {matched.length.toLocaleString('pt-BR')} municípios
           </span>
         </span>
-        <span className="font-semibold tabular-nums text-blue-700 dark:text-blue-400">
-          {cmMarkers.length.toLocaleString('pt-BR')}{' '}
-          {cmMarkers.length === 1 ? 'CM atendido' : 'CMs atendidos'}
-          <span className="mx-1.5 font-normal text-slate-300 dark:text-slate-600">·</span>
-          <span className="font-mono">
-            {totalPlantTechnicians.toLocaleString('pt-BR')} técnicos na planta
+        <span className="flex flex-wrap items-center gap-1.5 font-semibold tabular-nums">
+          <span className="text-blue-700 dark:text-blue-400">
+            {cmMarkers.length.toLocaleString('pt-BR')}{' '}
+            {cmMarkers.length === 1 ? 'CM' : 'CMs'}
           </span>
+          <span className="font-normal text-slate-300 dark:text-slate-600">·</span>
+          <span className="font-mono text-blue-700 dark:text-blue-400">
+            {totalPlantTechnicians.toLocaleString('pt-BR')} ativos
+          </span>
+          {totalVacancies > 0 && (
+            <>
+              <span className="font-normal text-slate-300 dark:text-slate-600">·</span>
+              <span className="font-mono text-violet-700 dark:text-violet-400">
+                {totalVacancies.toLocaleString('pt-BR')} vagas
+              </span>
+            </>
+          )}
         </span>
       </div>
+
+      {equipes.length > 0 && (
+        <div className="mb-2.5 rounded-lg border border-slate-100 bg-slate-50/70 px-2.5 py-2 dark:border-slate-800 dark:bg-slate-950/60">
+          <EquipeStatusFilterBar
+            compact
+            selected={activeEquipeStatuses}
+            onChange={handleEquipeStatusesChange}
+            counts={equipeStatusCounts}
+          />
+        </div>
+      )}
 
       <div className="relative min-h-0 flex-1">
         {!keyChecked ? (
@@ -1712,12 +1828,21 @@ export function BrazilGoogleMapCard({
           <span>Maior volume</span>
         </div>
 
-        <div className="flex items-center gap-1.5">
-          <span className="inline-flex items-center gap-0.5 rounded border border-white bg-blue-700 px-1 py-0.5 font-mono text-[9px] font-bold leading-none text-white shadow-xs dark:border-slate-800">
-            <Users className="h-2.5 w-2.5" />
-            <span>N</span>
-          </span>
-          <span>CM atendido · técnicos existentes na planta (Equipes)</span>
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-1.5">
+            <span className="inline-flex items-center gap-0.5 rounded border border-white bg-blue-700 px-1 py-0.5 font-mono text-[9px] font-bold leading-none text-white shadow-xs dark:border-slate-800">
+              <Users className="h-2.5 w-2.5" />
+              <span>N</span>
+            </span>
+            <span>Ativos / Atestado</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <span className="inline-flex items-center gap-0.5 rounded border border-white bg-violet-700 px-1 py-0.5 font-mono text-[9px] font-bold leading-none text-white shadow-xs dark:border-slate-800">
+              <UserPlus className="h-2.5 w-2.5" />
+              <span>+V</span>
+            </span>
+            <span>Vagas (A contratar / Nova vaga)</span>
+          </div>
         </div>
       </div>
 

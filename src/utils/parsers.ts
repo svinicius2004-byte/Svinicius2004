@@ -159,6 +159,50 @@ function parseBrDateTimeMs(raw: string): number | null {
   return d ? d.getTime() : null;
 }
 
+function normalizeDateStringToBr(raw: string, preferUsOrder = false): string {
+  const s = cleanCell(raw, 40);
+  if (!s) return '';
+
+  const slashMatch = s.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{2,4})$/);
+  if (slashMatch) {
+    const p1 = Number.parseInt(slashMatch[1], 10);
+    const p2 = Number.parseInt(slashMatch[2], 10);
+    let year = Number.parseInt(slashMatch[3], 10);
+    if (year < 100) year += 2000;
+
+    let day = p1;
+    let month = p2;
+    if (preferUsOrder) {
+      if (p1 >= 1 && p1 <= 12 && p2 >= 1 && p2 <= 31) {
+        month = p1;
+        day = p2;
+      } else if (p1 > 12 && p2 >= 1 && p2 <= 12) {
+        day = p1;
+        month = p2;
+      }
+    } else if (p2 > 12 && p1 >= 1 && p1 <= 12) {
+      month = p1;
+      day = p2;
+    }
+
+    const dt = new Date(year, month - 1, day);
+    if (
+      !Number.isNaN(dt.getTime()) &&
+      dt.getFullYear() === year &&
+      dt.getMonth() === month - 1 &&
+      dt.getDate() === day
+    ) {
+      return `${String(day).padStart(2, '0')}/${String(month).padStart(2, '0')}/${year}`;
+    }
+  }
+
+  const parsed = parseBrDateTime(s);
+  if (parsed) {
+    return `${String(parsed.getDate()).padStart(2, '0')}/${String(parsed.getMonth() + 1).padStart(2, '0')}/${parsed.getFullYear()}`;
+  }
+  return s;
+}
+
 function formatDurationMs(diffMs: number): string {
   const totalSec = Math.max(0, Math.floor(diffMs / 1000));
   const h = String(Math.floor(totalSec / 3600)).padStart(2, '0');
@@ -221,6 +265,7 @@ const EXPECTED_TOKEN_GROUPS_BY_KEY: Record<DatasetKey, string[][]> = {
     ['SEQUENCIA', 'SIGLA', 'LOCALIDADE_NOME', 'PRIORIDADE', 'PRAZO'],
   ],
   gmg: [
+    ['COD', 'TIPO', 'UF', 'SITE', 'SIGLA', 'CM SIGLA', 'CM', 'STATUS GMG', 'PRAZO DE VALIDADE', 'QTDE DE BATERIAS'],
     ['COD', 'TIPO', 'UF', 'SITE', 'SIGLA', 'CM SIGLA', 'CM', 'STATUS GMG'],
     ['COD', 'TIPO', 'SITE', 'SIGLA', 'STATUS ATUAL FUNC. GMG'],
   ],
@@ -755,11 +800,12 @@ export function parseDatasetBytes<K extends DatasetKey>(
   }
 
   if (key === 'gmg') {
+    const isBinary = isBinarySpreadsheet(bytes);
     const headerIdx = findHeaderRowIndex(matrix, EXPECTED_TOKEN_GROUPS_BY_KEY.gmg);
     const rawHeaders = matrix[headerIdx] || [];
     const headers = rawHeaders.map((h) => cleanCell(h, 120)).filter(Boolean).slice(0, 60);
 
-    // GMGs has duplicate header names (CM, OBSERVAÇÃO, AÇÃO, DATA PREV. CORRETIVA),
+    // GMGs has duplicate header names in legacy sheets (CM, OBSERVAÇÃO, AÇÃO, DATA PREV. CORRETIVA),
     // so resolve by occurrence order via normalized header arrays.
     const findAllIndices = (token: string): number[] => {
       const target = stripDots(token);
@@ -770,10 +816,13 @@ export function parseDatasetBytes<K extends DatasetKey>(
       return indices;
     };
 
-    const firstIdx = (token: string): number => {
-      const target = stripDots(token);
-      const idx = rawHeaders.findIndex((h) => stripDots(normalizeHeader(h)) === target);
-      return idx;
+    const firstIdx = (...tokens: string[]): number => {
+      for (const token of tokens) {
+        const target = stripDots(token);
+        const idx = rawHeaders.findIndex((h) => stripDots(normalizeHeader(h)) === target);
+        if (idx >= 0) return idx;
+      }
+      return -1;
     };
 
     const cmIndices = findAllIndices('CM');
@@ -795,7 +844,9 @@ export function parseDatasetBytes<K extends DatasetKey>(
     const idxCm2 = firstIdx('CM2');
     const idxMun = firstIdx('MUNICIPIO');
     const idxEnd = firstIdx('ENDERECO');
-    const idxKva = firstIdx('KVA');
+    const idxAtivo = firstIdx('ATIVO');
+    const idxDenomAtivo = firstIdx('DENOMINACAO ATIVO');
+    const idxKva = firstIdx('GMG-002 - CAPACIDADE NOMINAL GMG (KVA)', 'KVA');
     const idxTanque = firstIdx('CAPACIDADE TANQUE (L)');
     const idxFab = firstIdx('FABRICANTE DO GERADOR?');
     const idxGrade = firstIdx('GRADE PROTECAO');
@@ -826,6 +877,32 @@ export function parseDatasetBytes<K extends DatasetKey>(
     const idxNumOs = firstIdx('NUM. OS');
     const idxStatusAtualAlarm = firstIdx('STATUS ATUAL ALARMISTICA');
 
+    // Starter battery columns from updated GMG base
+    const idxDataInstalBat = firstIdx(
+      'GMG-025 - DATA INSTALACAO DA BATERIA DE PARTIDA',
+      'DATA INSTALACAO DA BATERIA DE PARTIDA'
+    );
+    const idxModeloBat = firstIdx('MODELO', 'MODELO BATERIA');
+    const idxCapBat = firstIdx(
+      'GMG-026 - CAPACIDADE DA BATERIA DE PARTIDA',
+      'CAPACIDADE DA BATERIA DE PARTIDA'
+    );
+    const idxTensaoBat = firstIdx(
+      'GMG-027 - TENSAO DO BANCO DE BATERIAS DE PARTIDA',
+      'TENSAO DO BANCO DE BATERIAS DE PARTIDA'
+    );
+    const idxDataFabBat = firstIdx(
+      'GMG-029 - DATA FABRICACAO DA BATERIA DE PARTIDA',
+      'DATA FABRICACAO DA BATERIA DE PARTIDA'
+    );
+    const idxPrazoValBat = firstIdx('PRAZO DE VALIDADE');
+    const idxQtdeBat = firstIdx('QTDE DE BATERIAS', 'QTD DE BATERIAS');
+    const idxSolCompra = firstIdx('SOLICITACAO DE COMPRA');
+    const idxPrevTroca = firstIdx('PEVISAO DE TROCA', 'PREVISAO DE TROCA');
+    const idxNovaPrevTroca = firstIdx('NOVA PREVISAO');
+    const idxOsSubst = firstIdx('OS DA SUBSTITUICAO');
+    const idxDataTroca = firstIdx('DATA DA TROCA');
+
     const rows: GmgRecord[] = [];
     for (let r = headerIdx + 1; r < matrix.length; r++) {
       const row = matrix[r];
@@ -840,10 +917,45 @@ export function parseDatasetBytes<K extends DatasetKey>(
         continue;
       }
 
+      const rawTipo = at(row, idxTipo, 80);
+      const tipo = rawTipo === '#N/D' ? '' : rawTipo;
+      const ativo = at(row, idxAtivo, 100);
+      const denominacaoAtivo = at(row, idxDenomAtivo, 160);
+      const rawFab = at(row, idxFab, 80);
+      const derivedFab =
+        rawFab || (denominacaoAtivo ? denominacaoAtivo.split(/\s*-\s*/)[0]?.trim() || '' : '');
+      const rawKva = at(row, idxKva, 40);
+      const derivedKva =
+        rawKva ||
+        (denominacaoAtivo.match(/(\d+(?:[.,]\d+)?)\s*KVA/i)?.[1] || '');
+
+      const dataInstalacaoBateria = normalizeDateStringToBr(
+        at(row, idxDataInstalBat, 40),
+        false
+      );
+      const dataFabricacaoBateria = normalizeDateStringToBr(
+        at(row, idxDataFabBat, 40),
+        !isBinary
+      );
+      const previsaoTroca = normalizeDateStringToBr(at(row, idxPrevTroca, 40), !isBinary);
+      const novaPrevisaoTroca = normalizeDateStringToBr(
+        at(row, idxNovaPrevTroca, 40),
+        !isBinary
+      );
+      const dataTroca = normalizeDateStringToBr(at(row, idxDataTroca, 40), !isBinary);
+      const osSubstituicao = at(row, idxOsSubst, 60);
+      const numOs = at(row, idxNumOs, 60) || osSubstituicao;
+      const mesAnoBateriaLegacy = at(row, idxBateria, 40);
+      const mesAnoBateria =
+        mesAnoBateriaLegacy ||
+        (dataInstalacaoBateria.length >= 10
+          ? `${dataInstalacaoBateria.slice(3, 5)}/${dataInstalacaoBateria.slice(6, 10)}`
+          : '');
+
       rows.push({
         id: `gmg_${r}_${cod || rows.length}`,
         cod,
-        tipo: at(row, idxTipo, 80),
+        tipo,
         preco: at(row, idxPreco, 40),
         uf: at(row, idxUf, 20),
         site,
@@ -854,9 +966,9 @@ export function parseDatasetBytes<K extends DatasetKey>(
         cm2: at(row, idxCm2, 80),
         municipio: at(row, idxMun, 100),
         endereco: at(row, idxEnd, 200),
-        kva: at(row, idxKva, 40),
+        kva: derivedKva,
         capacidadeTanque: at(row, idxTanque, 40),
-        fabricante: at(row, idxFab, 80),
+        fabricante: derivedFab,
         gradeProtecao: at(row, idxGrade, 60),
         anoAtivacao: at(row, idxAno, 20),
         dataAtivacao: at(row, idxDataAtiv, 40),
@@ -864,7 +976,7 @@ export function parseDatasetBytes<K extends DatasetKey>(
         falha: at(row, idxFalha, 200),
         observacaoGeral: at(row, obsIndices[0], 800),
         horimetro: at(row, idxHorimetro, 40),
-        mesAnoBateria: at(row, idxBateria, 40),
+        mesAnoBateria,
         sensorOleoAgua: at(row, idxSensor, 80),
         parametrizacaoUsca: at(row, idxParam, 80),
         progUscaSeg: at(row, idxSeg, 40),
@@ -886,12 +998,28 @@ export function parseDatasetBytes<K extends DatasetKey>(
         statusAtualFunc: at(row, idxStatusFunc, 80),
         obsAtualFunc: at(row, obsIndices[1], 1000),
         acaoAtualFunc: at(row, acaoIndices[0], 1000),
-        numOs: at(row, idxNumOs, 60),
+        numOs,
         dataPrevCorretivaFunc: at(row, dataPrevIndices[0], 60),
         statusAtualAlarmistica: at(row, idxStatusAtualAlarm, 80),
         obsAtualAlarmistica: at(row, obsIndices[2], 1000),
         acaoAtualAlarmistica: at(row, acaoIndices[1], 1000),
         dataPrevCorretivaAlarm: at(row, dataPrevIndices[1], 60),
+        ...(ativo ? { ativo } : {}),
+        ...(denominacaoAtivo ? { denominacaoAtivo } : {}),
+        ...(dataInstalacaoBateria ? { dataInstalacaoBateria } : {}),
+        ...(at(row, idxModeloBat, 80) ? { modeloBateria: at(row, idxModeloBat, 80) } : {}),
+        ...(at(row, idxCapBat, 40) ? { capacidadeBateria: at(row, idxCapBat, 40) } : {}),
+        ...(at(row, idxTensaoBat, 40) ? { tensaoBateria: at(row, idxTensaoBat, 40) } : {}),
+        ...(dataFabricacaoBateria ? { dataFabricacaoBateria } : {}),
+        ...(at(row, idxPrazoValBat, 40)
+          ? { prazoValidadeBateria: at(row, idxPrazoValBat, 40) }
+          : {}),
+        ...(at(row, idxQtdeBat, 20) ? { qtdeBaterias: at(row, idxQtdeBat, 20) } : {}),
+        ...(at(row, idxSolCompra, 60) ? { solicitacaoCompra: at(row, idxSolCompra, 60) } : {}),
+        ...(previsaoTroca ? { previsaoTroca } : {}),
+        ...(novaPrevisaoTroca ? { novaPrevisaoTroca } : {}),
+        ...(osSubstituicao ? { osSubstituicao } : {}),
+        ...(dataTroca ? { dataTroca } : {}),
       });
     }
     return { headers, rows: rows as DatasetRowMap[K][] };

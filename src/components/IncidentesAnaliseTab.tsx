@@ -16,7 +16,15 @@ import {
 } from 'lucide-react';
 import type { EquipeRecord, IncidenteRecord } from '../types/operations';
 import { exportRowsToCsv, parseBrDateTime } from '../utils/parsers';
+import {
+  buildCmEquipeIndex,
+  classifyEquipeStatus,
+  DEFAULT_EQUIPE_STATUS_FILTERS,
+  normalizeEquipeMatchKey,
+  type EquipeStatusCategory,
+} from '../utils/equipeStatus';
 import { BrazilGoogleMapCard } from './BrazilGoogleMapCard';
+import { EquipeStatusFilterBar } from './EquipeStatusFilterBar';
 import { MultiSelectFilter } from './MultiSelectFilter';
 import { classifyPrazo, EMPTY_VALUE, toggleItem } from '../hooks/useIncidentesFilters';
 
@@ -97,50 +105,6 @@ function formatAxisTickPtBr(value: number): string {
   return value.toFixed(2).replace(/0$/, '').replace('.', ',');
 }
 
-function normalizeMatchKey(raw: string): string {
-  return (raw || '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toUpperCase()
-    .replace(/[^A-Z0-9 ]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function stripCmPrefix(normKey: string): string {
-  return normKey
-    .replace(/^(CM|BASE|POLO|FILIAL|REGIONAL|AREA|MACROAREA)\s+/, '')
-    .trim();
-}
-
-function isEquipeVacancy(row: EquipeRecord): boolean {
-  const idFunc = row.idFunc || row.idTel || '';
-  const func = row.funcionario || row.tecnico || '';
-  const fields = `${normalizeMatchKey(idFunc)} ${normalizeMatchKey(func)} ${normalizeMatchKey(row.situacao)}`;
-  return (
-    fields.includes('CONTRATAR') ||
-    fields.includes('VAGA') ||
-    fields.includes('REPOR') ||
-    fields.includes('EM ABERTO')
-  );
-}
-
-function isEquipeInactive(row: EquipeRecord): boolean {
-  const sit = normalizeMatchKey(row.situacao);
-  return sit.includes('INATIV') || sit.includes('DESLIGAD') || sit.includes('DEMITID');
-}
-
-function isEquipeAway(row: EquipeRecord): boolean {
-  const func = row.funcionario || row.tecnico || '';
-  const fields = `${normalizeMatchKey(func)} ${normalizeMatchKey(row.situacao)}`;
-  return (
-    fields.includes('AFASTAD') ||
-    fields.includes('ATESTAD') ||
-    fields.includes('LICENC') ||
-    fields.includes('FERIAS')
-  );
-}
-
 export function IncidentesAnaliseTab({
   rows,
   equipes = [],
@@ -214,6 +178,9 @@ export function IncidentesAnaliseTab({
   );
   const [cmFilters, setCmFilters] = useState<string[]>([]);
   const [municipioFilters, setMunicipioFilters] = useState<string[]>([]);
+  const [equipeStatusFilters, setEquipeStatusFilters] = useState<EquipeStatusCategory[]>(
+    DEFAULT_EQUIPE_STATUS_FILTERS
+  );
   const [selectedHour, setSelectedHour] = useState<number | null>(null);
   const [hoveredHour, setHoveredHour] = useState<number | null>(null);
   const [hoveredAvgHour, setHoveredAvgHour] = useState<number | null>(null);
@@ -565,76 +532,31 @@ export function IncidentesAnaliseTab({
       .map(([name, count]) => ({ name, count }));
   }, [detailRows]);
 
+  const equipeStatusCounts = useMemo(() => {
+    const selectedUfSet = new Set(ufFilters.map((u) => u.trim().toUpperCase()));
+    const counts: Record<EquipeStatusCategory, number> = {
+      ATIVO: 0,
+      ATESTADO: 0,
+      A_CONTRATAR: 0,
+      NOVA_VAGA: 0,
+    };
+    for (const eq of equipes) {
+      const uf = (eq.uf || '').trim().toUpperCase();
+      if (selectedUfSet.size > 0 && uf && !selectedUfSet.has(uf)) continue;
+      const cat = classifyEquipeStatus(eq);
+      if (cat !== 'INATIVO') counts[cat] += 1;
+    }
+    return counts;
+  }, [equipes, ufFilters]);
+
   // Base de técnicos por CM (Equipes) cruzada com eventos registrados por CM no recorte
   const cmTechStats = useMemo(() => {
-    interface TechBucket {
-      key: string;
-      labelCounts: Map<string, number>;
-      ufCounts: Map<string, number>;
-      existingCount: number;
-      activeCount: number;
-      awayCount: number;
-    }
-
     const selectedUfSet = new Set(ufFilters.map((u) => u.trim().toUpperCase()));
-    const techByNormKey = new Map<string, TechBucket>();
-
-    for (const eq of equipes) {
-      const cmRaw = (eq.cm || eq.macroarea || '').trim();
-      const cmNorm = normalizeMatchKey(cmRaw);
-      if (!cmNorm || cmNorm === 'SEM CM' || cmNorm === 'NAO INFORMADO' || cmNorm === 'N A') {
-        continue;
-      }
-      const uf = (eq.uf || '').trim().toUpperCase();
-      if (selectedUfSet.size > 0 && uf && !selectedUfSet.has(uf)) {
-        continue;
-      }
-
-      if (isEquipeVacancy(eq) || isEquipeInactive(eq)) {
-        continue;
-      }
-
-      let bucket = techByNormKey.get(cmNorm);
-      if (!bucket) {
-        bucket = {
-          key: cmNorm,
-          labelCounts: new Map(),
-          ufCounts: new Map(),
-          existingCount: 0,
-          activeCount: 0,
-          awayCount: 0,
-        };
-        techByNormKey.set(cmNorm, bucket);
-      }
-
-      bucket.labelCounts.set(cmRaw, (bucket.labelCounts.get(cmRaw) || 0) + 1);
-      if (uf) bucket.ufCounts.set(uf, (bucket.ufCounts.get(uf) || 0) + 1);
-      bucket.existingCount += 1;
-      if (isEquipeAway(eq)) {
-        bucket.awayCount += 1;
-      } else {
-        bucket.activeCount += 1;
-      }
-    }
-
-    const strippedTechIndex = new Map<string, TechBucket | null>();
-    for (const bucket of techByNormKey.values()) {
-      const stripped = stripCmPrefix(bucket.key);
-      if (!stripped) continue;
-      if (!strippedTechIndex.has(stripped)) {
-        strippedTechIndex.set(stripped, bucket);
-      } else {
-        strippedTechIndex.set(stripped, null); // ambiguous prefix-stripped match
-      }
-    }
-
-    const resolveTechBucket = (cmNorm: string): TechBucket | null => {
-      const direct = techByNormKey.get(cmNorm);
-      if (direct) return direct;
-      const stripped = stripCmPrefix(cmNorm);
-      if (!stripped) return null;
-      return strippedTechIndex.get(stripped) || null;
-    };
+    const { resolveBucket } = buildCmEquipeIndex(
+      equipes,
+      selectedUfSet,
+      equipeStatusFilters
+    );
 
     interface EventCmBucket {
       key: string;
@@ -647,7 +569,7 @@ export function IncidentesAnaliseTab({
     for (const item of detailRows) {
       const cmRaw = (item.row.cm || '').trim();
       if (!cmRaw) continue;
-      const cmNorm = normalizeMatchKey(cmRaw);
+      const cmNorm = normalizeEquipeMatchKey(cmRaw);
       if (!cmNorm) continue;
 
       let cur = eventByCm.get(cmNorm);
@@ -666,7 +588,7 @@ export function IncidentesAnaliseTab({
     }
 
     for (const cmFilter of cmFilters) {
-      const cmNorm = normalizeMatchKey(cmFilter);
+      const cmNorm = normalizeEquipeMatchKey(cmFilter);
       if (cmNorm && !eventByCm.has(cmNorm)) {
         eventByCm.set(cmNorm, {
           key: cmNorm,
@@ -679,20 +601,26 @@ export function IncidentesAnaliseTab({
 
     const rowsList = Array.from(eventByCm.values())
       .map((ev) => {
-        const tech = resolveTechBucket(ev.key);
-        const techTotal = tech?.existingCount || 0;
-        const techActive = tech?.activeCount || 0;
-        const techAway = tech?.awayCount || 0;
+        const tech = resolveBucket(ev.label);
+        const ativo = tech?.ativoCount || 0;
+        const atestado = tech?.atestadoCount || 0;
+        const aContratar = tech?.aContratarCount || 0;
+        const novaVaga = tech?.novaVagaCount || 0;
+        const selectedPersonnel = tech?.selectedPersonnelCount || 0;
+        const selectedVacancies = tech?.selectedVacancyCount || 0;
+        const selectedTotal = tech?.selectedTotalCount || 0;
+
         const primaryUf =
           Array.from(ev.ufCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] ||
-          (tech
-            ? Array.from(tech.ufCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] || ''
-            : '');
-        const eventsPerTech = techTotal > 0 ? ev.eventsCount / techTotal : null;
-        const eventsPerActiveTech = techActive > 0 ? ev.eventsCount / techActive : null;
+          tech?.uf ||
+          '';
+
+        const eventsPerTech = selectedTotal > 0 ? ev.eventsCount / selectedTotal : null;
+        const eventsPerPersonnel =
+          selectedPersonnel > 0 ? ev.eventsCount / selectedPersonnel : null;
         const eventsPerTechPerDay =
-          techTotal > 0 && hourlyStats.periodDaysCount > 0
-            ? ev.eventsCount / techTotal / hourlyStats.periodDaysCount
+          selectedTotal > 0 && hourlyStats.periodDaysCount > 0
+            ? ev.eventsCount / selectedTotal / hourlyStats.periodDaysCount
             : null;
 
         return {
@@ -700,11 +628,16 @@ export function IncidentesAnaliseTab({
           cm: ev.label,
           uf: primaryUf,
           eventsCount: ev.eventsCount,
-          techTotal,
-          techActive,
-          techAway,
+          ativo,
+          atestado,
+          aContratar,
+          novaVaga,
+          selectedPersonnel,
+          selectedVacancies,
+          selectedTotal,
+          hasEquipeBase: Boolean(tech),
           eventsPerTech,
-          eventsPerActiveTech,
+          eventsPerPersonnel,
           eventsPerTechPerDay,
         };
       })
@@ -717,15 +650,21 @@ export function IncidentesAnaliseTab({
 
     let matchedEvents = 0;
     let matchedTechs = 0;
-    let matchedActiveTechs = 0;
+    let matchedPersonnel = 0;
+    let matchedVacancies = 0;
     let matchedCmCount = 0;
     let maxEventsPerTech = 0;
+    let maxTeamCapacity = 0;
 
     for (const r of rowsList) {
-      if (r.techTotal > 0) {
+      if (r.selectedTotal > maxTeamCapacity) {
+        maxTeamCapacity = r.selectedTotal;
+      }
+      if (r.selectedTotal > 0) {
         matchedEvents += r.eventsCount;
-        matchedTechs += r.techTotal;
-        matchedActiveTechs += r.techActive;
+        matchedTechs += r.selectedTotal;
+        matchedPersonnel += r.selectedPersonnel;
+        matchedVacancies += r.selectedVacancies;
         matchedCmCount += 1;
         if (r.eventsPerTech !== null && r.eventsPerTech > maxEventsPerTech) {
           maxEventsPerTech = r.eventsPerTech;
@@ -734,8 +673,8 @@ export function IncidentesAnaliseTab({
     }
 
     const overallEventsPerTech = matchedTechs > 0 ? matchedEvents / matchedTechs : null;
-    const overallEventsPerActiveTech =
-      matchedActiveTechs > 0 ? matchedEvents / matchedActiveTechs : null;
+    const overallEventsPerPersonnel =
+      matchedPersonnel > 0 ? matchedEvents / matchedPersonnel : null;
     const overallEventsPerTechPerDay =
       matchedTechs > 0 && hourlyStats.periodDaysCount > 0
         ? matchedEvents / matchedTechs / hourlyStats.periodDaysCount
@@ -745,14 +684,16 @@ export function IncidentesAnaliseTab({
       rows: rowsList,
       matchedEvents,
       matchedTechs,
-      matchedActiveTechs,
+      matchedPersonnel,
+      matchedVacancies,
       matchedCmCount,
       maxEventsPerTech,
+      maxTeamCapacity: Math.max(1, maxTeamCapacity),
       overallEventsPerTech,
-      overallEventsPerActiveTech,
+      overallEventsPerPersonnel,
       overallEventsPerTechPerDay,
     };
-  }, [equipes, ufFilters, detailRows, cmFilters, hourlyStats.periodDaysCount]);
+  }, [equipes, ufFilters, equipeStatusFilters, detailRows, cmFilters, hourlyStats.periodDaysCount]);
 
   const totalPages = Math.max(1, Math.ceil(detailRows.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -1002,6 +943,21 @@ export function IncidentesAnaliseTab({
             </div>
           </div>
         </div>
+
+        {/* Equipe Status Filter Row */}
+        {equipes.length > 0 && (
+          <div className="mt-3 border-t border-slate-100 pt-3 dark:border-slate-800">
+            <EquipeStatusFilterBar
+              compact
+              selected={equipeStatusFilters}
+              onChange={(next) => {
+                setEquipeStatusFilters(next);
+                setPage(1);
+              }}
+              counts={equipeStatusCounts}
+            />
+          </div>
+        )}
 
         {/* Dynamic Filter Controls per Mode */}
         <div className="mt-3 border-t border-slate-100 pt-3 dark:border-slate-800">
@@ -1421,15 +1377,26 @@ export function IncidentesAnaliseTab({
           <p className="mt-1 text-xs tabular-nums text-slate-500 dark:text-slate-400">
             {cmTechStats.matchedTechs > 0 ? (
               <>
-                {cmTechStats.matchedEvents.toLocaleString('pt-BR')} ev. ·{' '}
-                {cmTechStats.matchedTechs.toLocaleString('pt-BR')} téc. ({cmTechStats.matchedCmCount}{' '}
-                {cmTechStats.matchedCmCount === 1 ? 'CM' : 'CMs'})
+                <span className="font-medium text-blue-700 dark:text-blue-400">
+                  {cmTechStats.matchedPersonnel.toLocaleString('pt-BR')} ativos
+                </span>
+                {cmTechStats.matchedVacancies > 0 && (
+                  <>
+                    {' + '}
+                    <span className="font-medium text-violet-700 dark:text-violet-400">
+                      {cmTechStats.matchedVacancies.toLocaleString('pt-BR')} vagas
+                    </span>
+                  </>
+                )}
+                {' · '}
+                {cmTechStats.matchedCmCount}{' '}
+                {cmTechStats.matchedCmCount === 1 ? 'CM' : 'CMs'}
                 {cmTechStats.overallEventsPerTechPerDay !== null
-                  ? ` · ${cmTechStats.overallEventsPerTechPerDay.toFixed(2).replace('.', ',')}/téc./dia`
+                  ? ` · ${cmTechStats.overallEventsPerTechPerDay.toFixed(2).replace('.', ',')}/dia`
                   : ''}
               </>
             ) : (
-              'Sem técnicos por CM vinculados'
+              'Sem equipes no filtro selecionado'
             )}
           </p>
         </div>
@@ -1920,12 +1887,13 @@ export function IncidentesAnaliseTab({
                 <strong className="text-slate-900 dark:text-slate-100">
                   {formatAvgPtBr(cmTechStats.overallEventsPerTech)} ev./téc.
                 </strong>
-                {cmTechStats.overallEventsPerActiveTech !== null && (
-                  <span className="text-slate-400 dark:text-slate-500">
-                    {' '}
-                    ({formatAvgPtBr(cmTechStats.overallEventsPerActiveTech)} / ativo)
-                  </span>
-                )}
+                {cmTechStats.overallEventsPerPersonnel !== null &&
+                  cmTechStats.matchedVacancies > 0 && (
+                    <span className="text-slate-400 dark:text-slate-500">
+                      {' '}
+                      ({formatAvgPtBr(cmTechStats.overallEventsPerPersonnel)} sem vagas)
+                    </span>
+                  )}
               </span>
             )}
 
@@ -1939,14 +1907,18 @@ export function IncidentesAnaliseTab({
                     CM: r.cm,
                     UF: r.uf,
                     Eventos_Registrados: r.eventsCount,
-                    Tecnicos_Base: r.techTotal,
-                    Tecnicos_Ativos: r.techActive,
-                    Afastados_Ferias: r.techAway,
+                    Ativos: r.ativo,
+                    Atestado: r.atestado,
+                    A_Contratar: r.aContratar,
+                    Nova_Vaga: r.novaVaga,
+                    Efetivo_Filtrado_Azul: r.selectedPersonnel,
+                    Vagas_Filtradas_Roxo: r.selectedVacancies,
+                    Total_Equipe_Filtro: r.selectedTotal,
                     Media_Eventos_Por_Tecnico:
                       r.eventsPerTech !== null ? r.eventsPerTech.toFixed(2).replace('.', ',') : '',
-                    Media_Eventos_Por_Tecnico_Ativo:
-                      r.eventsPerActiveTech !== null
-                        ? r.eventsPerActiveTech.toFixed(2).replace('.', ',')
+                    Media_Eventos_Por_Efetivo:
+                      r.eventsPerPersonnel !== null
+                        ? r.eventsPerPersonnel.toFixed(2).replace('.', ',')
                         : '',
                     Media_Eventos_Por_Tecnico_Dia:
                       r.eventsPerTechPerDay !== null
@@ -1964,113 +1936,231 @@ export function IncidentesAnaliseTab({
           </div>
         </div>
 
+        {equipes.length > 0 && (
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-100 bg-slate-50/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/60">
+            <EquipeStatusFilterBar
+              compact
+              selected={equipeStatusFilters}
+              onChange={(next) => {
+                setEquipeStatusFilters(next);
+                setPage(1);
+              }}
+              counts={equipeStatusCounts}
+            />
+            <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2.5 w-2.5 rounded-xs bg-blue-700" />
+                Ativos / Atestado
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2.5 w-2.5 rounded-xs bg-violet-700" />
+                Vagas (A contratar / Nova vaga)
+              </span>
+            </div>
+          </div>
+        )}
+
         {cmTechStats.rows.length === 0 ? (
           <p className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
             Nenhum evento com CM identificado para os filtros selecionados.
           </p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[680px] border-collapse text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 text-[11px] font-semibold text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                  <th className="py-2 pr-3">CM</th>
-                  <th className="py-2 pr-3 text-right">Eventos</th>
-                  <th className="py-2 pr-3 text-right">Técnicos (Ativos)</th>
-                  <th className="py-2 pr-3 text-right">Eventos / Técnico</th>
-                  <th className="py-2 pr-3 text-right">Eventos / Téc. Ativo</th>
-                  <th className="py-2 pr-3 text-right">Média / Téc. / Dia</th>
-                  <th className="w-[160px] py-2 text-right">Carga relativa</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                {cmTechStats.rows.map((r) => {
-                  const isCmSelected = cmFilters.includes(r.cm);
-                  const barPct =
-                    r.eventsPerTech !== null && cmTechStats.maxEventsPerTech > 0
-                      ? Math.max(4, Math.round((r.eventsPerTech / cmTechStats.maxEventsPerTech) * 100))
-                      : 0;
+          <div className="space-y-4">
+            {/* Visual Team Status Bars by CM: Blue for active/atestado vs Violet for vacancies */}
+            {cmTechStats.rows.some((r) => r.selectedTotal > 0) && (
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                {cmTechStats.rows
+                  .filter((r) => r.selectedTotal > 0)
+                  .map((r) => {
+                    const isCmSelected = cmFilters.includes(r.cm);
+                    const persPct =
+                      cmTechStats.maxTeamCapacity > 0
+                        ? (r.selectedPersonnel / cmTechStats.maxTeamCapacity) * 100
+                        : 0;
+                    const vacPct =
+                      cmTechStats.maxTeamCapacity > 0
+                        ? (r.selectedVacancies / cmTechStats.maxTeamCapacity) * 100
+                        : 0;
 
-                  return (
-                    <tr
-                      key={r.key}
-                      onClick={() => {
-                        if (availableCms.includes(r.cm)) {
-                          setCmFilters((prev) => toggleItem(prev, r.cm));
-                          setPage(1);
-                        }
-                      }}
-                      title={
-                        availableCms.includes(r.cm)
-                          ? `Clique para filtrar o CM ${r.cm}`
-                          : undefined
-                      }
-                      className={`transition-colors ${
-                        availableCms.includes(r.cm) ? 'cursor-pointer' : ''
-                      } ${
-                        isCmSelected
-                          ? 'bg-blue-50/70 dark:bg-blue-950/30'
-                          : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40'
-                      }`}
-                    >
-                      <td className="py-2 pr-3 font-medium text-slate-800 dark:text-slate-200">
-                        <span>{r.cm}</span>
-                        {r.uf && (
-                          <span className="ml-1.5 text-[11px] text-slate-400 dark:text-slate-500">
-                            · {r.uf}
+                    return (
+                      <button
+                        key={`chart_${r.key}`}
+                        type="button"
+                        onClick={() => {
+                          if (availableCms.includes(r.cm)) {
+                            setCmFilters((prev) => toggleItem(prev, r.cm));
+                            setPage(1);
+                          }
+                        }}
+                        className={`rounded-lg border p-3 text-left transition-colors ${
+                          isCmSelected
+                            ? 'border-blue-500 bg-blue-50/60 dark:border-blue-500 dark:bg-blue-950/30'
+                            : 'border-slate-200/80 bg-white hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950/40 dark:hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            {r.cm}
+                            {r.uf ? ` · ${r.uf}` : ''}
                           </span>
-                        )}
-                      </td>
-                      <td className="py-2 pr-3 text-right font-mono font-semibold tabular-nums text-slate-800 dark:text-slate-200">
-                        {r.eventsCount.toLocaleString('pt-BR')}
-                      </td>
-                      <td className="py-2 pr-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                        {r.techTotal > 0 ? (
-                          <>
-                            <span className="font-semibold text-slate-800 dark:text-slate-200">
-                              {r.techTotal}
-                            </span>
-                            <span className="ml-1 text-[11px] text-slate-400 dark:text-slate-500">
-                              ({r.techActive})
-                            </span>
-                          </>
-                        ) : (
-                          <span className="text-slate-400">Sem base</span>
-                        )}
-                      </td>
-                      <td className="py-2 pr-3 text-right font-mono font-bold tabular-nums text-blue-700 dark:text-blue-300">
-                        {r.eventsPerTech !== null ? formatAvgPtBr(r.eventsPerTech) : '—'}
-                      </td>
-                      <td className="py-2 pr-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                        {r.eventsPerActiveTech !== null ? formatAvgPtBr(r.eventsPerActiveTech) : '—'}
-                      </td>
-                      <td className="py-2 pr-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                        {r.eventsPerTechPerDay !== null
-                          ? r.eventsPerTechPerDay.toFixed(2).replace('.', ',')
-                          : '—'}
-                      </td>
-                      <td className="py-2">
-                        <div className="flex items-center justify-end gap-2">
-                          <div className="h-1.5 w-28 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
-                            {barPct > 0 && (
-                              <div
-                                className="h-full rounded-full bg-blue-600"
-                                style={{ width: `${barPct}%` }}
-                              />
+                          <div className="flex shrink-0 items-center gap-1">
+                            {r.selectedPersonnel > 0 && (
+                              <span
+                                className="rounded bg-blue-700 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums text-white"
+                                title={`Efetivo (${r.ativo} ativos + ${r.atestado} atestado)`}
+                              >
+                                {r.selectedPersonnel}
+                              </span>
+                            )}
+                            {r.selectedVacancies > 0 && (
+                              <span
+                                className="rounded bg-violet-700 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums text-white"
+                                title={`Vagas (${r.aContratar} a contratar + ${r.novaVaga} nova vaga)`}
+                              >
+                                +{r.selectedVacancies}
+                              </span>
                             )}
                           </div>
                         </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+
+                        <div className="mt-2 flex h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                          {persPct > 0 && (
+                            <div
+                              className="h-full bg-blue-700"
+                              style={{ width: `${persPct}%` }}
+                            />
+                          )}
+                          {vacPct > 0 && (
+                            <div
+                              className="h-full bg-violet-700"
+                              style={{ width: `${vacPct}%` }}
+                            />
+                          )}
+                        </div>
+
+                        <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] tabular-nums text-slate-500 dark:text-slate-400">
+                          <span>{r.eventsCount.toLocaleString('pt-BR')} eventos</span>
+                          <span className="font-mono font-bold text-blue-700 dark:text-blue-300">
+                            {r.eventsPerTech !== null
+                              ? `${formatAvgPtBr(r.eventsPerTech)} ev./téc.`
+                              : '—'}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+              </div>
+            )}
+
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[740px] border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 text-[11px] font-semibold text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                    <th className="py-2 pr-3">CM</th>
+                    <th className="py-2 pr-3 text-right">Eventos</th>
+                    <th className="py-2 pr-3 text-right">Ativos / Atest.</th>
+                    <th className="py-2 pr-3 text-right">Vagas</th>
+                    <th className="py-2 pr-3 text-right">Total Filtro</th>
+                    <th className="py-2 pr-3 text-right">Eventos / Técnico</th>
+                    <th className="py-2 pr-3 text-right">Média / Téc. / Dia</th>
+                    <th className="w-[150px] py-2 text-right">Carga relativa</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                  {cmTechStats.rows.map((r) => {
+                    const isCmSelected = cmFilters.includes(r.cm);
+                    const barPct =
+                      r.eventsPerTech !== null && cmTechStats.maxEventsPerTech > 0
+                        ? Math.max(4, Math.round((r.eventsPerTech / cmTechStats.maxEventsPerTech) * 100))
+                        : 0;
+
+                    return (
+                      <tr
+                        key={r.key}
+                        onClick={() => {
+                          if (availableCms.includes(r.cm)) {
+                            setCmFilters((prev) => toggleItem(prev, r.cm));
+                            setPage(1);
+                          }
+                        }}
+                        title={
+                          availableCms.includes(r.cm)
+                            ? `Clique para filtrar o CM ${r.cm}`
+                            : undefined
+                        }
+                        className={`transition-colors ${
+                          availableCms.includes(r.cm) ? 'cursor-pointer' : ''
+                        } ${
+                          isCmSelected
+                            ? 'bg-blue-50/70 dark:bg-blue-950/30'
+                            : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40'
+                        }`}
+                      >
+                        <td className="py-2 pr-3 font-medium text-slate-800 dark:text-slate-200">
+                          <span>{r.cm}</span>
+                          {r.uf && (
+                            <span className="ml-1.5 text-[11px] text-slate-400 dark:text-slate-500">
+                              · {r.uf}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 pr-3 text-right font-mono font-semibold tabular-nums text-slate-800 dark:text-slate-200">
+                          {r.eventsCount.toLocaleString('pt-BR')}
+                        </td>
+                        <td className="py-2 pr-3 text-right font-mono tabular-nums">
+                          {r.selectedPersonnel > 0 ? (
+                            <span className="inline-flex items-center rounded bg-blue-700 px-1.5 py-0.5 text-[11px] font-bold text-white">
+                              {r.selectedPersonnel}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">0</span>
+                          )}
+                        </td>
+                        <td className="py-2 pr-3 text-right font-mono tabular-nums">
+                          {r.selectedVacancies > 0 ? (
+                            <span className="inline-flex items-center rounded bg-violet-700 px-1.5 py-0.5 text-[11px] font-bold text-white">
+                              +{r.selectedVacancies}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">0</span>
+                          )}
+                        </td>
+                        <td className="py-2 pr-3 text-right font-mono font-semibold tabular-nums text-slate-700 dark:text-slate-200">
+                          {r.hasEquipeBase ? r.selectedTotal : <span className="text-slate-400">Sem base</span>}
+                        </td>
+                        <td className="py-2 pr-3 text-right font-mono font-bold tabular-nums text-blue-700 dark:text-blue-300">
+                          {r.eventsPerTech !== null ? formatAvgPtBr(r.eventsPerTech) : '—'}
+                        </td>
+                        <td className="py-2 pr-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                          {r.eventsPerTechPerDay !== null
+                            ? r.eventsPerTechPerDay.toFixed(2).replace('.', ',')
+                            : '—'}
+                        </td>
+                        <td className="py-2">
+                          <div className="flex items-center justify-end gap-2">
+                            <div className="h-1.5 w-28 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                              {barPct > 0 && (
+                                <div
+                                  className="h-full rounded-full bg-blue-600"
+                                  style={{ width: `${barPct}%` }}
+                                />
+                              )}
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
 
         <p className="mt-2.5 text-[11px] text-slate-400 dark:text-slate-500">
-          Cálculo: eventos registrados no CM dentro do recorte divididos pelos técnicos existentes
-          na planta daquele CM (base Equipes); clique em um CM para filtrar todo o painel.
+          Cálculo: eventos registrados no CM dentro do recorte divididos pelo total de equipes
+          selecionadas no filtro de status; caixas azuis indicam ativos/atestado e caixas roxas
+          indicam vagas (a contratar / nova vaga).
         </p>
       </div>
 
@@ -2081,22 +2171,27 @@ export function IncidentesAnaliseTab({
         selectedUfs={ufFilters}
         selectedLocalidades={municipioFilters}
         selectedCms={cmFilters}
+        selectedEquipeStatuses={equipeStatusFilters}
+        onChangeEquipeStatuses={(next) => {
+          setEquipeStatusFilters(next);
+          setPage(1);
+        }}
         onSelectUf={(uf) => {
           setUfFilters((prev) => toggleItem(prev, uf));
           setSelectedHour(null);
           setPage(1);
         }}
         onSelectLocalidade={(loc) => {
-          const targetNorm = normalizeMatchKey(loc);
+          const targetNorm = normalizeEquipeMatchKey(loc);
           const canonical =
-            availableMunicipios.find((m) => normalizeMatchKey(m) === targetNorm) || loc;
+            availableMunicipios.find((m) => normalizeEquipeMatchKey(m) === targetNorm) || loc;
           setMunicipioFilters((prev) => toggleItem(prev, canonical));
           setSelectedHour(null);
           setPage(1);
         }}
         onSelectCm={(cm) => {
-          const targetNorm = normalizeMatchKey(cm);
-          const canonical = availableCms.find((c) => normalizeMatchKey(c) === targetNorm);
+          const targetNorm = normalizeEquipeMatchKey(cm);
+          const canonical = availableCms.find((c) => normalizeEquipeMatchKey(c) === targetNorm);
           if (!canonical) return;
           setCmFilters((prev) => toggleItem(prev, canonical));
           setSelectedHour(null);

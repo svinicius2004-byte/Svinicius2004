@@ -88,6 +88,11 @@ const EMPTY_DATASETS: AllDatasetsState = {
 const LEGACY_CLEARED_EQUIPES_HASH =
   '605e29090bfa72c989e3300a9e550275b9799c5ec0adf10af3aff5710e983d07';
 
+const LEGACY_BUNDLED_GMG_HASHES = new Set([
+  '92e8dd0b018f2bedac50a62cc661426456ad12f646bf350be09b37d116e92fd7',
+  '337307bf8e7cb929715de832e00c8ad8c4776a1b2e4711992c2957738b11183e',
+]);
+
 type AppTabKey = DatasetKey | 'incidentes_analise' | 'incidentes_sla' | 'analise_ia';
 
 const TABS: {
@@ -412,8 +417,9 @@ export default function App() {
         let validCached: LocalDatasetState<K> | null = null;
         if (cached && Array.isArray(cached.rows) && cached.rows.length > 0) {
           if (
-            key === 'equipes' &&
-            getBaseSourceHash(cached.sourceHash) === LEGACY_CLEARED_EQUIPES_HASH
+            (key === 'equipes' &&
+              getBaseSourceHash(cached.sourceHash) === LEGACY_CLEARED_EQUIPES_HASH) ||
+            (key === 'gmg' && LEGACY_BUNDLED_GMG_HASHES.has(getBaseSourceHash(cached.sourceHash)))
           ) {
             void clearCachedDataset(LOCAL_ACTIVE_SCOPE, key);
           } else {
@@ -890,7 +896,10 @@ export default function App() {
             }
             hydratedCloudSigRef.current[key] = cloudSig;
           } else if (
-            getBaseSourceHash(cloudMeta.sourceHash) === LEGACY_CLEARED_EQUIPES_HASH &&
+            ((key === ('equipes' as DatasetKey) &&
+              getBaseSourceHash(cloudMeta.sourceHash) === LEGACY_CLEARED_EQUIPES_HASH) ||
+              (key === ('gmg' as DatasetKey) &&
+                LEGACY_BUNDLED_GMG_HASHES.has(getBaseSourceHash(cloudMeta.sourceHash)))) &&
             localData.sourceType !== 'upload' &&
             localData.sourceType !== 'external_url'
           ) {
@@ -2296,6 +2305,7 @@ export default function App() {
                 <IncidentesSlaTab
                   key={`sla_${getBaseSourceHash(datasets.incidentes.hash) || 'incidentes'}`}
                   rows={datasets.incidentes.rows as IncidenteRecord[]}
+                  equipes={datasets.equipes.rows as EquipeRecord[]}
                   onUploadFile={(file) => handleUploadFile('incidentes', file)}
                 />
               )}

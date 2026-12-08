@@ -44,7 +44,7 @@ const SOURCES: SourceDefinition[] = [
     key: 'gmg',
     label: 'GMGs Estacionário e Móvel - VCO',
     fileName: 'GMGs Estacionario_Movel - VCO.csv',
-    relativePath: 'public/assets/aistudio/GMGs_Estacionario_Movel_-_VCO_92e8dd0b',
+    relativePath: 'public/assets/aistudio/GMGs_Estacionario_Movel_-_VCO_2c37398b',
   },
 ];
 

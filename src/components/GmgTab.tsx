@@ -2,7 +2,10 @@ import React, { useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
-  BellRing,
+  BatteryCharging,
+  Calendar,
+  CalendarClock,
+  CheckCircle2,
   CloudUpload,
   Cpu,
   Download,
@@ -17,10 +20,29 @@ import type {
   FailureAnalysisResult,
   GmgRecord,
 } from '../types/operations';
-import { exportRowsToCsv } from '../utils/parsers';
+import { exportRowsToCsv, parseBrDateTime } from '../utils/parsers';
 import { HorizontalRankedBars } from './AnalyticsCharts';
 import { FailureAnalysisResultPanel } from './FailureAnalysisResultPanel';
 import { MultiSelectFilter } from './MultiSelectFilter';
+
+type GmgSubView = 'fleet' | 'batteries';
+type BatteryValidityKey = 'VENCIDO' | 'A_VENCER' | 'VALIDO' | 'SEM_PRAZO';
+type BatteryStageKey = 'PENDENTE' | 'EM_EXECUCAO' | 'SUBSTITUIDA';
+
+const MONTH_SHORT_PT = [
+  'Jan',
+  'Fev',
+  'Mar',
+  'Abr',
+  'Mai',
+  'Jun',
+  'Jul',
+  'Ago',
+  'Set',
+  'Out',
+  'Nov',
+  'Dez',
+] as const;
 
 function toggleItem<T>(list: T[], value: T): T[] {
   return list.includes(value) ? list.filter((item) => item !== value) : [...list, value];
@@ -57,6 +79,120 @@ function classifyAlarmStatus(val: string): 'OK' | 'NOK' | 'PENDENTE' {
   return 'PENDENTE';
 }
 
+function normalizeTextUpper(val: string | undefined): string {
+  return (val || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toUpperCase();
+}
+
+function classifyBatteryValidity(row: GmgRecord): BatteryValidityKey {
+  const norm = normalizeTextUpper(row.prazoValidadeBateria);
+  if (norm.includes('VENCIDO') || norm.includes('EXPIRAD')) return 'VENCIDO';
+  if (norm.includes('A VENCER') || norm.includes('PROXIMO')) return 'A_VENCER';
+  if (norm.includes('VALIDO')) return 'VALIDO';
+  return 'SEM_PRAZO';
+}
+
+function formatBatteryValidityLabel(key: BatteryValidityKey): string {
+  if (key === 'VENCIDO') return 'Vencido';
+  if (key === 'A_VENCER') return 'A vencer';
+  if (key === 'VALIDO') return 'Válido';
+  return 'Sem prazo';
+}
+
+function classifyBatteryStage(row: GmgRecord): BatteryStageKey {
+  if ((row.dataTroca || '').trim()) return 'SUBSTITUIDA';
+  const obsNorm = normalizeTextUpper(getObsLabel(row));
+  if (
+    (row.osSubstituicao || '').trim() ||
+    (row.solicitacaoCompra || '').trim() ||
+    obsNorm.includes('ENTREGUE') ||
+    obsNorm.includes('SUBSTITUID')
+  ) {
+    return 'EM_EXECUCAO';
+  }
+  return 'PENDENTE';
+}
+
+function formatMonthKeyLabel(monthKey: string): string {
+  if (monthKey === 'SEM_PREVISAO') return 'Sem previsão';
+  const [yyyy, mm] = monthKey.split('-');
+  const idx = Number.parseInt(mm, 10) - 1;
+  const shortName = MONTH_SHORT_PT[idx] || '';
+  return shortName ? `${mm}/${yyyy} · ${shortName}` : `${mm}/${yyyy}`;
+}
+
+interface BatteryMeta {
+  validity: BatteryValidityKey;
+  stage: BatteryStageKey;
+  qty: number;
+  targetDate: Date | null;
+  targetDateStr: string;
+  isEstimatedDate: boolean;
+  monthKey: string;
+  daysToDeadline: number | null;
+  isApproachingDeadline: boolean;
+}
+
+function computeBatteryMeta(row: GmgRecord, todayMidnightMs: number): BatteryMeta {
+  const validity = classifyBatteryValidity(row);
+  const stage = classifyBatteryStage(row);
+  const qtyParsed = Number.parseInt((row.qtdeBaterias || '').trim(), 10);
+  const qty = Number.isFinite(qtyParsed) && qtyParsed > 0 ? qtyParsed : 1;
+
+  const novaStr = (row.novaPrevisaoTroca || '').trim();
+  const prevStr = (row.previsaoTroca || '').trim();
+  let targetDateStr = novaStr || prevStr;
+  let targetDate = targetDateStr ? parseBrDateTime(targetDateStr) : null;
+  let isEstimatedDate = false;
+
+  if (!targetDate && (row.dataInstalacaoBateria || '').trim()) {
+    const inst = parseBrDateTime(row.dataInstalacaoBateria || '');
+    if (inst) {
+      const est = new Date(inst.getFullYear() + 2, inst.getMonth(), inst.getDate());
+      targetDate = est;
+      targetDateStr = `${String(est.getDate()).padStart(2, '0')}/${String(est.getMonth() + 1).padStart(2, '0')}/${est.getFullYear()}`;
+      isEstimatedDate = true;
+    }
+  }
+
+  const monthKey = targetDate
+    ? `${targetDate.getFullYear()}-${String(targetDate.getMonth() + 1).padStart(2, '0')}`
+    : 'SEM_PREVISAO';
+
+  const daysToDeadline = targetDate
+    ? Math.round(
+        (new Date(
+          targetDate.getFullYear(),
+          targetDate.getMonth(),
+          targetDate.getDate()
+        ).getTime() -
+          todayMidnightMs) /
+          86_400_000
+      )
+    : null;
+
+  const isApproachingDeadline =
+    stage !== 'SUBSTITUIDA' &&
+    (validity === 'VENCIDO' ||
+      validity === 'A_VENCER' ||
+      (daysToDeadline !== null && daysToDeadline <= 90));
+
+  return {
+    validity,
+    stage,
+    qty,
+    targetDate,
+    targetDateStr,
+    isEstimatedDate,
+    monthKey,
+    daysToDeadline,
+    isApproachingDeadline,
+  };
+}
+
 export function GmgTab({
   rows,
   onSaveRow,
@@ -66,12 +202,21 @@ export function GmgTab({
   onSaveRow: (index: number, updated: GmgRecord, summary: string) => Promise<void>;
   onUploadFile: (file: File) => Promise<void>;
 }) {
+  const [subView, setSubView] = useState<GmgSubView>('fleet');
   const [search, setSearch] = useState('');
   const [funcFilters, setFuncFilters] = useState<string[]>([]);
   const [alarmFilters, setAlarmFilters] = useState<string[]>([]);
   const [tipoFilters, setTipoFilters] = useState<string[]>([]);
   const [ufFilters, setUfFilters] = useState<string[]>([]);
   const [cmFilters, setCmFilters] = useState<string[]>([]);
+
+  // Starter Battery tracking filters
+  const [batteryValidityFilters, setBatteryValidityFilters] = useState<BatteryValidityKey[]>([]);
+  const [batteryStageFilters, setBatteryStageFilters] = useState<BatteryStageKey[]>([]);
+  const [batteryModelFilters, setBatteryModelFilters] = useState<string[]>([]);
+  const [selectedBatteryMonth, setSelectedBatteryMonth] = useState<string>('ALL');
+  const [nearDeadlineOnly, setNearDeadlineOnly] = useState<boolean>(false);
+
   const [editing, setEditing] = useState<{ index: number; draft: GmgRecord } | null>(null);
   const [saving, setSaving] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
@@ -80,6 +225,24 @@ export function GmgTab({
     result: FailureAnalysisResult;
     analyzedAt: string;
   } | null>(null);
+
+  const todayMidnightMs = useMemo(() => {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  }, []);
+
+  const hasBatteryColumns = useMemo(
+    () =>
+      rows.some((r) =>
+        Boolean(
+          r.prazoValidadeBateria ||
+            r.modeloBateria ||
+            r.previsaoTroca ||
+            r.dataInstalacaoBateria
+        )
+      ),
+    [rows]
+  );
 
   const ufs = useMemo(
     () => Array.from(new Set(rows.map((r) => r.ufTel || r.uf).filter(Boolean))).sort(),
@@ -96,48 +259,104 @@ export function GmgTab({
     [rows]
   );
 
+  const batteryModels = useMemo(
+    () =>
+      Array.from(
+        new Set(rows.map((r) => (r.modeloBateria || '').trim()).filter(Boolean))
+      ).sort(),
+    [rows]
+  );
+
+  const enrichedRows = useMemo(
+    () =>
+      rows.map((row, index) => ({
+        row,
+        index,
+        battery: computeBatteryMeta(row, todayMidnightMs),
+      })),
+    [rows, todayMidnightMs]
+  );
+
   const filteredWithIndex = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return rows
-      .map((row, index) => ({ row, index }))
-      .filter(({ row }) => {
-        if (
-          funcFilters.length > 0 &&
-          !funcFilters.includes(classifyFuncStatus(getStatusGmg(row)))
-        ) {
-          return false;
-        }
-        if (
-          alarmFilters.length > 0 &&
-          !alarmFilters.includes(classifyAlarmStatus(getStatusAlarmistica(row)))
-        ) {
-          return false;
-        }
-        if (tipoFilters.length > 0 && !tipoFilters.includes(row.tipo || 'Sem tipo')) {
-          return false;
-        }
-        const rowUf = row.ufTel || row.uf;
-        const rowCm = getCmLabel(row) || 'Sem CM';
-        if (ufFilters.length > 0 && !ufFilters.includes(rowUf)) return false;
-        if (cmFilters.length > 0 && !cmFilters.includes(rowCm)) return false;
-        if (!q) return true;
-        return (
-          row.cod.toLowerCase().includes(q) ||
-          row.tipo.toLowerCase().includes(q) ||
-          row.site.toLowerCase().includes(q) ||
-          row.sigla.toLowerCase().includes(q) ||
-          (row.cmSigla || '').toLowerCase().includes(q) ||
-          rowCm.toLowerCase().includes(q) ||
-          row.municipio.toLowerCase().includes(q) ||
-          row.endereco.toLowerCase().includes(q) ||
-          row.fabricante.toLowerCase().includes(q) ||
-          row.falha.toLowerCase().includes(q) ||
-          row.tecnico.toLowerCase().includes(q) ||
-          row.numOs.toLowerCase().includes(q) ||
-          getObsLabel(row).toLowerCase().includes(q)
-        );
-      });
-  }, [rows, search, funcFilters, alarmFilters, tipoFilters, ufFilters, cmFilters]);
+    return enrichedRows.filter(({ row, battery }) => {
+      if (
+        funcFilters.length > 0 &&
+        !funcFilters.includes(classifyFuncStatus(getStatusGmg(row)))
+      ) {
+        return false;
+      }
+      if (
+        alarmFilters.length > 0 &&
+        !alarmFilters.includes(classifyAlarmStatus(getStatusAlarmistica(row)))
+      ) {
+        return false;
+      }
+      if (tipoFilters.length > 0 && !tipoFilters.includes(row.tipo || 'Sem tipo')) {
+        return false;
+      }
+      const rowUf = row.ufTel || row.uf;
+      const rowCm = getCmLabel(row) || 'Sem CM';
+      if (ufFilters.length > 0 && !ufFilters.includes(rowUf)) return false;
+      if (cmFilters.length > 0 && !cmFilters.includes(rowCm)) return false;
+
+      if (
+        batteryValidityFilters.length > 0 &&
+        !batteryValidityFilters.includes(battery.validity)
+      ) {
+        return false;
+      }
+      if (
+        batteryStageFilters.length > 0 &&
+        !batteryStageFilters.includes(battery.stage)
+      ) {
+        return false;
+      }
+      if (
+        batteryModelFilters.length > 0 &&
+        !batteryModelFilters.includes((row.modeloBateria || '').trim() || 'Sem modelo')
+      ) {
+        return false;
+      }
+      if (nearDeadlineOnly && !battery.isApproachingDeadline) {
+        return false;
+      }
+
+      if (!q) return true;
+      return (
+        row.cod.toLowerCase().includes(q) ||
+        row.tipo.toLowerCase().includes(q) ||
+        row.site.toLowerCase().includes(q) ||
+        row.sigla.toLowerCase().includes(q) ||
+        (row.ativo || '').toLowerCase().includes(q) ||
+        (row.denominacaoAtivo || '').toLowerCase().includes(q) ||
+        (row.cmSigla || '').toLowerCase().includes(q) ||
+        rowCm.toLowerCase().includes(q) ||
+        row.municipio.toLowerCase().includes(q) ||
+        row.endereco.toLowerCase().includes(q) ||
+        row.fabricante.toLowerCase().includes(q) ||
+        (row.modeloBateria || '').toLowerCase().includes(q) ||
+        (row.solicitacaoCompra || '').toLowerCase().includes(q) ||
+        (row.osSubstituicao || '').toLowerCase().includes(q) ||
+        row.falha.toLowerCase().includes(q) ||
+        row.tecnico.toLowerCase().includes(q) ||
+        row.numOs.toLowerCase().includes(q) ||
+        getObsLabel(row).toLowerCase().includes(q)
+      );
+    });
+  }, [
+    enrichedRows,
+    search,
+    funcFilters,
+    alarmFilters,
+    tipoFilters,
+    ufFilters,
+    cmFilters,
+    batteryValidityFilters,
+    batteryStageFilters,
+    batteryModelFilters,
+    nearDeadlineOnly,
+  ]);
 
   const metrics = useMemo(() => {
     const total = filteredWithIndex.length;
@@ -163,6 +382,26 @@ export function GmgTab({
       filteredWithIndex.map(({ row }) => getCmLabel(row)).filter(Boolean)
     ).size;
 
+    let totalBateriasUnidades = 0;
+    let batVencidas = 0;
+    let batAVencer = 0;
+    let batValidas = 0;
+    let batSubstituidas = 0;
+    let batEmExecucao = 0;
+    let batProximas = 0;
+
+    for (const { battery } of filteredWithIndex) {
+      totalBateriasUnidades += battery.qty;
+      if (battery.validity === 'VENCIDO') batVencidas += 1;
+      else if (battery.validity === 'A_VENCER') batAVencer += 1;
+      else if (battery.validity === 'VALIDO') batValidas += 1;
+
+      if (battery.stage === 'SUBSTITUIDA') batSubstituidas += 1;
+      else if (battery.stage === 'EM_EXECUCAO') batEmExecucao += 1;
+
+      if (battery.isApproachingDeadline) batProximas += 1;
+    }
+
     return {
       total,
       funcOk,
@@ -176,8 +415,100 @@ export function GmgTab({
       comFalha,
       comExecucao,
       distinctCms,
+      totalBateriasUnidades,
+      batVencidas,
+      batAVencer,
+      batValidas,
+      batSubstituidas,
+      batEmExecucao,
+      batProximas,
+      batAlertCount: batVencidas + batAVencer,
     };
   }, [filteredWithIndex]);
+
+  // Global alert count across all GMG rows for tab badge
+  const globalBatteryAlertCount = useMemo(
+    () =>
+      enrichedRows.filter(
+        ({ battery }) =>
+          battery.stage !== 'SUBSTITUIDA' &&
+          (battery.validity === 'VENCIDO' || battery.validity === 'A_VENCER')
+      ).length,
+    [enrichedRows]
+  );
+
+  // Monthly grouping for Baterias de Partida view
+  const monthlySchedule = useMemo(() => {
+    interface MonthBucket {
+      monthKey: string;
+      label: string;
+      totalSites: number;
+      totalUnits: number;
+      vencido: number;
+      aVencer: number;
+      valido: number;
+      substituidas: number;
+      semOs: number;
+    }
+    const map = new Map<string, MonthBucket>();
+
+    for (const { battery } of filteredWithIndex) {
+      const key = battery.monthKey;
+      let acc = map.get(key);
+      if (!acc) {
+        acc = {
+          monthKey: key,
+          label: formatMonthKeyLabel(key),
+          totalSites: 0,
+          totalUnits: 0,
+          vencido: 0,
+          aVencer: 0,
+          valido: 0,
+          substituidas: 0,
+          semOs: 0,
+        };
+        map.set(key, acc);
+      }
+      acc.totalSites += 1;
+      acc.totalUnits += battery.qty;
+      if (battery.validity === 'VENCIDO') acc.vencido += 1;
+      else if (battery.validity === 'A_VENCER') acc.aVencer += 1;
+      else if (battery.validity === 'VALIDO') acc.valido += 1;
+
+      if (battery.stage === 'SUBSTITUIDA') acc.substituidas += 1;
+      else if (battery.stage === 'PENDENTE') acc.semOs += 1;
+    }
+
+    return Array.from(map.values()).sort((a, b) => {
+      if (a.monthKey === 'SEM_PREVISAO') return 1;
+      if (b.monthKey === 'SEM_PREVISAO') return -1;
+      return a.monthKey.localeCompare(b.monthKey);
+    });
+  }, [filteredWithIndex]);
+
+  const monthlyBatteryRows = useMemo(() => {
+    const base =
+      selectedBatteryMonth === 'ALL'
+        ? filteredWithIndex
+        : filteredWithIndex.filter(({ battery }) => battery.monthKey === selectedBatteryMonth);
+
+    const priorityWeight = (b: BatteryMeta) => {
+      if (b.stage === 'SUBSTITUIDA') return 4;
+      if (b.validity === 'VENCIDO') return 0;
+      if (b.validity === 'A_VENCER') return 1;
+      if (b.validity === 'VALIDO') return 2;
+      return 3;
+    };
+
+    return [...base].sort((a, b) => {
+      const pw = priorityWeight(a.battery) - priorityWeight(b.battery);
+      if (pw !== 0) return pw;
+      const da = a.battery.targetDate?.getTime() ?? Number.MAX_SAFE_INTEGER;
+      const db = b.battery.targetDate?.getTime() ?? Number.MAX_SAFE_INTEGER;
+      if (da !== db) return da - db;
+      return (a.row.site || '').localeCompare(b.row.site || '', 'pt-BR');
+    });
+  }, [filteredWithIndex, selectedBatteryMonth]);
 
   const statusFuncChart = useMemo(() => {
     const map = new Map<string, number>();
@@ -214,6 +545,33 @@ export function GmgTab({
       .slice(0, 12);
   }, [filteredWithIndex]);
 
+  const hasAnyFilters =
+    funcFilters.length > 0 ||
+    alarmFilters.length > 0 ||
+    tipoFilters.length > 0 ||
+    ufFilters.length > 0 ||
+    cmFilters.length > 0 ||
+    batteryValidityFilters.length > 0 ||
+    batteryStageFilters.length > 0 ||
+    batteryModelFilters.length > 0 ||
+    nearDeadlineOnly ||
+    selectedBatteryMonth !== 'ALL' ||
+    Boolean(search);
+
+  const clearAllGmgFilters = () => {
+    setFuncFilters([]);
+    setAlarmFilters([]);
+    setTipoFilters([]);
+    setUfFilters([]);
+    setCmFilters([]);
+    setBatteryValidityFilters([]);
+    setBatteryStageFilters([]);
+    setBatteryModelFilters([]);
+    setNearDeadlineOnly(false);
+    setSelectedBatteryMonth('ALL');
+    setSearch('');
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editing) return;
@@ -236,24 +594,30 @@ export function GmgTab({
     failureType: [
       g.falha,
       `Status GMG: ${getStatusGmg(g) || 'Pendente'}`,
-      `Alarmística: ${getStatusAlarmistica(g) || 'Pendente'}`,
+      g.prazoValidadeBateria ? `Bateria: ${g.prazoValidadeBateria}` : '',
     ]
       .filter(Boolean)
       .join(' · '),
-    alarmType: getStatusAlarmistica(g) || 'Supervisão GMG / USCA',
+    alarmType: getStatusAlarmistica(g) || 'Supervisão GMG / Bateria de Partida',
     alarmDescription: [
+      g.denominacaoAtivo ? `Ativo: ${g.denominacaoAtivo}` : '',
       g.observacaoGeral ? `Observação: ${g.observacaoGeral}` : '',
       g.obsAtualFunc ? `Obs. Funcionamento: ${g.obsAtualFunc}` : '',
-      g.obsAtualAlarmistica ? `Obs. Alarmística: ${g.obsAtualAlarmistica}` : '',
+      g.modeloBateria
+        ? `Bateria de Partida: ${g.modeloBateria} · ${g.capacidadeBateria || '?'}Ah · ${g.tensaoBateria || '?'}V (Qtd ${g.qtdeBaterias || '1'})`
+        : '',
+      g.dataInstalacaoBateria ? `Instalação Bat.: ${g.dataInstalacaoBateria}` : '',
+      g.prazoValidadeBateria ? `Validade Bat.: ${g.prazoValidadeBateria}` : '',
       g.horimetro ? `Horímetro: ${g.horimetro}` : '',
-      g.mesAnoBateria ? `Bateria: ${g.mesAnoBateria}` : '',
-      g.sensorOleoAgua ? `Sensor Óleo/Água: ${g.sensorOleoAgua}` : '',
-      g.parametrizacaoUsca ? `USCA: ${g.parametrizacaoUsca}` : '',
     ]
       .filter(Boolean)
       .join('\n'),
     affectation: g.statusGeral || 'Backup de energia do site',
-    severity: g.numOs ? `OS ${g.numOs}` : g.falha || '',
+    severity: g.osSubstituicao
+      ? `OS ${g.osSubstituicao}`
+      : g.numOs
+        ? `OS ${g.numOs}`
+        : g.falha || '',
     siteInfo: [g.cod, g.site, getCmLabel(g), g.municipio, g.ufTel || g.uf]
       .filter(Boolean)
       .join(' · '),
@@ -275,408 +639,939 @@ export function GmgTab({
     }
   };
 
+  const openEditor = (index: number, row: GmgRecord) => {
+    setEditing({
+      index,
+      draft: {
+        ...row,
+        statusGmg: getStatusGmg(row),
+        statusAtualFunc: getStatusGmg(row),
+        statusAlarmistica: getStatusAlarmistica(row),
+        statusAtualAlarmistica: getStatusAlarmistica(row),
+        observacaoGeral: getObsLabel(row),
+      },
+    });
+    setAiResult(null);
+    setAiError(null);
+  };
+
+  const exportFullGmgCsv = (targetRows: typeof filteredWithIndex, fileName: string) => {
+    exportRowsToCsv(
+      fileName,
+      targetRows.map(({ row, battery }) => ({
+        COD: row.cod,
+        TIPO: row.tipo,
+        UF: row.ufTel || row.uf,
+        Site: row.site,
+        SIGLA: row.sigla,
+        'CM SIGLA': row.cmSigla || '',
+        CM: getCmLabel(row),
+        'Município': row.municipio,
+        'Endereço': row.endereco,
+        Ativo: row.ativo || '',
+        'Denominação Ativo': row.denominacaoAtivo || '',
+        'STATUS GMG': getStatusGmg(row),
+        'Capacidade Nominal GMG (KVA)': row.kva,
+        'Data Instalação Bateria de Partida': row.dataInstalacaoBateria || '',
+        'MODELO BATERIA': row.modeloBateria || '',
+        'Capacidade Bateria (Ah)': row.capacidadeBateria || '',
+        'Tensão Banco Baterias (V)': row.tensaoBateria || '',
+        'Data Fabricação Bateria': row.dataFabricacaoBateria || '',
+        'Prazo de validade': row.prazoValidadeBateria || formatBatteryValidityLabel(battery.validity),
+        'Qtde de Baterias': row.qtdeBaterias || '',
+        'Solicitação de compra': row.solicitacaoCompra || '',
+        'Previsão de Troca': row.previsaoTroca || '',
+        'NOVA PREVISÃO': row.novaPrevisaoTroca || '',
+        'Mês Previsão': battery.monthKey === 'SEM_PREVISAO' ? '' : battery.monthKey,
+        'OS DA SUBSTITUIÇÃO': row.osSubstituicao || row.numOs || '',
+        'DATA DA TROCA': row.dataTroca || '',
+        'Observação': getObsLabel(row),
+      }))
+    );
+  };
+
   return (
     <div className="space-y-6">
-      {/* KPI Grid */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-            <span>Parque de GMGs</span>
-            <Zap className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-          </div>
-          <p className="mt-2 font-display text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-            {metrics.total.toLocaleString('pt-BR')}
-          </p>
-          <p className="mt-1 text-xs tabular-nums text-slate-500 dark:text-slate-400">
-            {metrics.distinctCms} CMs atendidos · estacionários e móveis
-          </p>
+      {/* Top Sub-View Bar + Upload / Export Actions */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 p-1 dark:border-slate-800 dark:bg-slate-950">
+          <button
+            type="button"
+            onClick={() => setSubView('fleet')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+              subView === 'fleet'
+                ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-white'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+            }`}
+          >
+            <Zap className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+            Parque de GMGs
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSubView('batteries')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+              subView === 'batteries'
+                ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-white'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+            }`}
+          >
+            <BatteryCharging className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+            Baterias de Partida · Vencimento por Mês
+            {globalBatteryAlertCount > 0 && (
+              <span className="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums text-amber-800 dark:bg-amber-950 dark:text-amber-300">
+                {globalBatteryAlertCount}
+              </span>
+            )}
+          </button>
         </div>
 
-        <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-            <span>Status GMG OK</span>
-            <Activity className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-          </div>
-          <p className="mt-2 font-display text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-            {metrics.funcOkPct}%
-          </p>
-          <p className="mt-1 text-xs tabular-nums text-slate-500 dark:text-slate-400">
-            {metrics.funcOk} OK · {metrics.funcNok} NOK
-          </p>
-        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700">
+            <CloudUpload className="h-3.5 w-3.5" />
+            Importar Planilha
+            <input
+              type="file"
+              accept=".csv,.xlsx,.xlsm,.xls"
+              className="hidden"
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (file) await onUploadFile(file);
+              }}
+            />
+          </label>
 
-        <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-            <span>Alarmística</span>
-            <BellRing className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-          </div>
-          <p className="mt-2 font-display text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-            {metrics.alarmClassified > 0 ? `${metrics.alarmOkPct}%` : `${metrics.alarmOk}`}
-          </p>
-          <p className="mt-1 text-xs tabular-nums text-slate-500 dark:text-slate-400">
-            {metrics.alarmOk} OK · {metrics.alarmNok} NOK · {metrics.alarmPendente} sem leitura
-          </p>
-        </div>
-
-        <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-            <span>Falhas &amp; Testes de Carga</span>
-            <AlertTriangle className="h-4 w-4 text-red-600 dark:text-red-400" />
-          </div>
-          <p className="mt-2 font-display text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-            {metrics.comFalha.toLocaleString('pt-BR')}
-          </p>
-          <p className="mt-1 text-xs tabular-nums text-slate-500 dark:text-slate-400">
-            {metrics.comFalha === 1 ? 'falha apontada' : 'falhas apontadas'} ·{' '}
-            {metrics.comExecucao} com cronograma/execução
-          </p>
+          <button
+            type="button"
+            onClick={() =>
+              exportFullGmgCsv(
+                subView === 'batteries' ? monthlyBatteryRows : filteredWithIndex,
+                subView === 'batteries'
+                  ? 'gmgs-baterias-vencimento-mensal.csv'
+                  : 'gmgs-vco-export.csv'
+              )
+            }
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Exportar CSV
+          </button>
         </div>
       </div>
 
-      {/* Charts */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <HorizontalRankedBars
-          title="Status do GMG"
-          subtitle="Situação operacional cadastrada na base"
-          items={statusFuncChart}
-          totalValue={filteredWithIndex.length}
-        />
-        <HorizontalRankedBars
-          title="GMGs por Centro de Manutenção (CM)"
-          subtitle="Clique em um ou mais CMs para filtrar os geradores"
-          items={cmBreakdownChart}
-          totalValue={filteredWithIndex.length}
-          selectedLabels={cmFilters}
-          onSelect={(label) => setCmFilters((prev) => toggleItem(prev, label))}
-          onClear={() => setCmFilters([])}
-        />
-      </div>
-
-      {/* Table Section */}
-      <div className="rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 p-4 dark:border-slate-800">
-          <div className="flex flex-1 flex-wrap items-center gap-2.5">
-            <div className="relative min-w-[220px] flex-1 sm:max-w-xs">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Buscar COD, Site, Sigla, Município, Técnico..."
-                className="w-full rounded-md border border-slate-200 bg-slate-50 py-1.5 pl-9 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:bg-slate-900"
-              />
+      {subView === 'fleet' ? (
+        <>
+          {/* KPI Grid */}
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+                <span>Parque de GMGs</span>
+                <Zap className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+              </div>
+              <p className="mt-2 font-display text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                {metrics.total.toLocaleString('pt-BR')}
+              </p>
+              <p className="mt-1 text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                {metrics.distinctCms} CMs atendidos · {metrics.totalBateriasUnidades} baterias
+              </p>
             </div>
 
-            <MultiSelectFilter
-              variant="toolbar"
-              accent="blue"
-              prefix="Status"
-              placeholder="Todos"
-              options={[
-                { value: 'OK', label: 'OK' },
-                { value: 'NOK', label: 'NOK' },
-                { value: 'INATIVO', label: 'Desativado / Furtado' },
-                { value: 'PENDENTE', label: 'Sem Status' },
-              ]}
-              selected={funcFilters}
-              onChange={setFuncFilters}
-              className="min-w-[145px]"
-            />
-
-            <MultiSelectFilter
-              variant="toolbar"
-              accent="blue"
-              prefix="Tipo"
-              placeholder="Todos"
-              options={tipos.map((t) => ({ value: t, label: t }))}
-              selected={tipoFilters}
-              onChange={setTipoFilters}
-              className="min-w-[130px]"
-            />
-
-            <MultiSelectFilter
-              variant="toolbar"
-              accent="blue"
-              prefix="Alarmística"
-              placeholder="Todos"
-              options={[
-                { value: 'OK', label: 'OK' },
-                { value: 'NOK', label: 'NOK' },
-                { value: 'PENDENTE', label: 'Sem Status' },
-              ]}
-              selected={alarmFilters}
-              onChange={setAlarmFilters}
-              className="min-w-[155px]"
-            />
-
-            <MultiSelectFilter
-              variant="toolbar"
-              accent="blue"
-              prefix="UF"
-              placeholder="Todos"
-              options={ufs.map((u) => ({ value: u, label: u }))}
-              selected={ufFilters}
-              onChange={setUfFilters}
-              className="min-w-[120px]"
-            />
-
-            <MultiSelectFilter
-              variant="toolbar"
-              accent="blue"
-              prefix="CM"
-              placeholder="Todos"
-              options={cms.map((c) => ({ value: c, label: c }))}
-              selected={cmFilters}
-              onChange={setCmFilters}
-              className="min-w-[155px]"
-            />
-
-            {(funcFilters.length > 0 ||
-              alarmFilters.length > 0 ||
-              tipoFilters.length > 0 ||
-              ufFilters.length > 0 ||
-              cmFilters.length > 0 ||
-              search) && (
-              <button
-                type="button"
-                onClick={() => {
-                  setFuncFilters([]);
-                  setAlarmFilters([]);
-                  setTipoFilters([]);
-                  setUfFilters([]);
-                  setCmFilters([]);
-                  setSearch('');
-                }}
-                className="text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
-              >
-                Limpar filtros
-              </button>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700">
-              <CloudUpload className="h-3.5 w-3.5" />
-              Importar Planilha
-              <input
-                type="file"
-                accept=".csv,.xlsx,.xlsm,.xls"
-                className="hidden"
-                onChange={async (e) => {
-                  const file = e.target.files?.[0];
-                  e.target.value = '';
-                  if (file) await onUploadFile(file);
-                }}
-              />
-            </label>
+            <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+                <span>Status GMG OK</span>
+                <Activity className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+              </div>
+              <p className="mt-2 font-display text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                {metrics.funcOkPct}%
+              </p>
+              <p className="mt-1 text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                {metrics.funcOk} OK · {metrics.funcNok} NOK
+              </p>
+            </div>
 
             <button
               type="button"
-              onClick={() =>
-                exportRowsToCsv(
-                  'gmgs-vco-export.csv',
-                  filteredWithIndex.map(({ row }) => ({
-                    COD: row.cod,
-                    TIPO: row.tipo,
-                    UF: row.ufTel || row.uf,
-                    Site: row.site,
-                    SIGLA: row.sigla,
-                    'CM SIGLA': row.cmSigla || '',
-                    CM: getCmLabel(row),
-                    'Município': row.municipio,
-                    'Endereço': row.endereco,
-                    KVA: row.kva,
-                    'Capacidade Tanque (l)': row.capacidadeTanque,
-                    'FABRICANTE DO GERADOR?': row.fabricante,
-                    'Grade Proteção': row.gradeProtecao,
-                    'Ano Ativação': row.anoAtivacao,
-                    'data ativação': row.dataAtivacao,
-                    'STATUS GMG': getStatusGmg(row),
-                    FALHA: row.falha,
-                    'OBSERVAÇÃO': getObsLabel(row),
-                    'HORÍMETRO': row.horimetro,
-                    'MÊS/ANO BATERIA GMG': row.mesAnoBateria,
-                    'ESTADO DO SENSOR DE ÓLEO/ÁGUA': row.sensorOleoAgua,
-                    'PARAMETRIZAÇÃO DA USCA': row.parametrizacaoUsca,
-                    'PROG. USCA SEGUNDA': row.progUscaSeg,
-                    'PROG. USCA TERÇA': row.progUscaTer,
-                    'PROG. USCA QUARTA': row.progUscaQua,
-                    'PROG. USCA QUINTA': row.progUscaQui,
-                    'PROG. USCA SEXTA': row.progUscaSex,
-                    'HISTÓRICO DE PARTIDAS DO GMG NOS ÚLTIMOS 30 DIAS': row.historicoPartidas30d,
-                    'STATUS ALARMISTICA': getStatusAlarmistica(row),
-                    'AUTON. BB': row.autonBb,
-                    'TEMPO DESLOC. TEC': row.tempoDeslocTec,
-                    'CRONOGRAMA TESTES CARGA': row.cronogramaTestesCarga,
-                    'DATA EXECUÇÃO': row.dataExecucao,
-                    TECNICO: row.tecnico,
-                  }))
-                )
-              }
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              onClick={() => {
+                setSubView('batteries');
+                setBatteryValidityFilters(['VENCIDO', 'A_VENCER']);
+              }}
+              className="rounded-lg border border-slate-200 bg-white p-5 text-left transition-colors hover:border-amber-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-amber-700"
             >
-              <Download className="h-3.5 w-3.5" />
-              Exportar CSV
+              <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+                <span>Baterias · Vencidas / A Vencer</span>
+                <BatteryCharging className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+              </div>
+              <p className="mt-2 font-display text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                {metrics.batAlertCount.toLocaleString('pt-BR')}
+              </p>
+              <p className="mt-1 text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                <span className="font-semibold text-red-600 dark:text-red-400">
+                  {metrics.batVencidas} vencidas
+                </span>{' '}
+                ·{' '}
+                <span className="font-semibold text-amber-600 dark:text-amber-400">
+                  {metrics.batAVencer} a vencer
+                </span>{' '}
+                · {metrics.batValidas} válidas
+              </p>
             </button>
+
+            <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+                <span>
+                  {hasBatteryColumns ? 'Trocas & OS Baterias' : 'Falhas & Testes de Carga'}
+                </span>
+                <CheckCircle2 className="h-4 w-4 text-teal-600 dark:text-teal-400" />
+              </div>
+              <p className="mt-2 font-display text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                {hasBatteryColumns
+                  ? metrics.batSubstituidas.toLocaleString('pt-BR')
+                  : metrics.comFalha.toLocaleString('pt-BR')}
+              </p>
+              <p className="mt-1 text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                {hasBatteryColumns
+                  ? `${metrics.batSubstituidas} trocadas · ${metrics.batEmExecucao} com OS / entregue`
+                  : `${metrics.comFalha} falhas · ${metrics.comExecucao} com execução`}
+              </p>
+            </div>
           </div>
-        </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left text-xs">
-            <thead>
-              <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
-                <th className="px-4 py-3">COD / Tipo</th>
-                <th className="px-4 py-3">Site / Sigla</th>
-                <th className="px-4 py-3">UF / CM / Município</th>
-                <th className="px-4 py-3">Status GMG</th>
-                <th className="px-4 py-3">Falha / Alarmística</th>
-                <th className="px-4 py-3">Horímetro / USCA</th>
-                <th className="px-4 py-3">Cronograma / Técnico</th>
-                <th className="px-4 py-3">Observação</th>
-                <th className="px-4 py-3 text-right">Inspecionar</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {filteredWithIndex.length === 0 ? (
-                <tr>
-                  <td
-                    colSpan={9}
-                    className="px-4 py-10 text-center text-xs text-slate-500 dark:text-slate-400"
+          {/* Charts */}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <HorizontalRankedBars
+              title="Status do GMG"
+              subtitle="Situação operacional cadastrada na base"
+              items={statusFuncChart}
+              totalValue={filteredWithIndex.length}
+            />
+            <HorizontalRankedBars
+              title="GMGs por Centro de Manutenção (CM)"
+              subtitle="Clique em um ou mais CMs para filtrar os geradores"
+              items={cmBreakdownChart}
+              totalValue={filteredWithIndex.length}
+              selectedLabels={cmFilters}
+              onSelect={(label) => setCmFilters((prev) => toggleItem(prev, label))}
+              onClear={() => setCmFilters([])}
+            />
+          </div>
+
+          {/* Fleet Table Section */}
+          <div className="rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 p-4 dark:border-slate-800">
+              <div className="flex flex-1 flex-wrap items-center gap-2.5">
+                <div className="relative min-w-[220px] flex-1 sm:max-w-xs">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="Buscar COD, Ativo, Site, Modelo, OS, SC..."
+                    className="w-full rounded-md border border-slate-200 bg-slate-50 py-1.5 pl-9 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:bg-slate-900"
+                  />
+                </div>
+
+                <MultiSelectFilter
+                  variant="toolbar"
+                  accent="blue"
+                  prefix="Validade Bat."
+                  placeholder="Todas"
+                  options={[
+                    { value: 'VENCIDO', label: 'Vencido' },
+                    { value: 'A_VENCER', label: 'A vencer' },
+                    { value: 'VALIDO', label: 'Válido' },
+                    { value: 'SEM_PRAZO', label: 'Sem prazo' },
+                  ]}
+                  selected={batteryValidityFilters}
+                  onChange={(next) => setBatteryValidityFilters(next as BatteryValidityKey[])}
+                  className="min-w-[160px]"
+                />
+
+                <MultiSelectFilter
+                  variant="toolbar"
+                  accent="blue"
+                  prefix="Status GMG"
+                  placeholder="Todos"
+                  options={[
+                    { value: 'OK', label: 'OK' },
+                    { value: 'NOK', label: 'NOK' },
+                    { value: 'INATIVO', label: 'Desativado / Furtado' },
+                    { value: 'PENDENTE', label: 'Sem Status' },
+                  ]}
+                  selected={funcFilters}
+                  onChange={setFuncFilters}
+                  className="min-w-[150px]"
+                />
+
+                <MultiSelectFilter
+                  variant="toolbar"
+                  accent="blue"
+                  prefix="Tipo"
+                  placeholder="Todos"
+                  options={tipos.map((t) => ({ value: t, label: t }))}
+                  selected={tipoFilters}
+                  onChange={setTipoFilters}
+                  className="min-w-[130px]"
+                />
+
+                <MultiSelectFilter
+                  variant="toolbar"
+                  accent="blue"
+                  prefix="UF"
+                  placeholder="Todos"
+                  options={ufs.map((u) => ({ value: u, label: u }))}
+                  selected={ufFilters}
+                  onChange={setUfFilters}
+                  className="min-w-[115px]"
+                />
+
+                <MultiSelectFilter
+                  variant="toolbar"
+                  accent="blue"
+                  prefix="CM"
+                  placeholder="Todos"
+                  options={cms.map((c) => ({ value: c, label: c }))}
+                  selected={cmFilters}
+                  onChange={setCmFilters}
+                  className="min-w-[155px]"
+                />
+
+                {hasAnyFilters && (
+                  <button
+                    type="button"
+                    onClick={clearAllGmgFilters}
+                    className="text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
                   >
-                    Nenhum GMG encontrado para os filtros aplicados.
-                  </td>
-                </tr>
-              ) : (
-                filteredWithIndex.map(({ row, index }) => {
-                  const statusGmg = getStatusGmg(row);
-                  const statusAlarm = getStatusAlarmistica(row);
-                  const funcKind = classifyFuncStatus(statusGmg);
-                  const alarmKind = classifyAlarmStatus(statusAlarm);
-                  const cmName = getCmLabel(row);
-                  const obs = row.acaoAtualFunc || getObsLabel(row);
+                    Limpar filtros
+                  </button>
+                )}
+              </div>
+            </div>
 
-                  return (
-                    <tr
-                      key={row.id}
-                      className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40"
-                    >
-                      <td className="whitespace-nowrap px-4 py-2.5">
-                        <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
-                          {row.cod || '—'}
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                          {row.tipo || '—'}
-                        </div>
-                      </td>
-                      <td className="px-4 py-2.5">
-                        <div className="font-medium text-slate-900 dark:text-slate-100">
-                          {row.site || '—'}
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                          {row.sigla || '—'}
-                          {row.kva ? ` · ${row.kva} kVA` : ''}
-                          {row.fabricante ? ` · ${row.fabricante}` : ''}
-                        </div>
-                      </td>
-                      <td className="px-4 py-2.5">
-                        <div className="font-mono text-[11px] font-medium text-slate-700 dark:text-slate-200">
-                          {row.ufTel || row.uf || '—'} ·{' '}
-                          {row.cmSigla ? `${row.cmSigla} (${cmName || '—'})` : cmName || '—'}
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                          {row.municipio || '—'}
-                        </div>
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-2.5">
-                        <span
-                          className={`inline-flex items-center rounded px-2 py-0.5 text-[11px] font-medium ${
-                            funcKind === 'OK'
-                              ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                              : funcKind === 'NOK'
-                                ? 'bg-red-50 text-red-700 dark:bg-red-950/60 dark:text-red-300'
-                                : 'bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
-                          }`}
-                        >
-                          {statusGmg || 'Pendente'}
-                        </span>
-                      </td>
-                      <td className="px-4 py-2.5">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span
-                            className={`inline-flex items-center rounded px-2 py-0.5 text-[11px] font-medium ${
-                              alarmKind === 'OK'
-                                ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                                : alarmKind === 'NOK'
-                                  ? 'bg-red-50 text-red-700 dark:bg-red-950/60 dark:text-red-300'
-                                  : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
-                            }`}
-                          >
-                            {statusAlarm || 'Sem leitura'}
-                          </span>
-                          {row.falha && (
-                            <span className="max-w-[160px] truncate text-[11px] font-medium text-red-600 dark:text-red-400">
-                              {row.falha}
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-2.5 font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-300">
-                        <div>{row.horimetro ? `${row.horimetro} h` : '—'}</div>
-                        {(row.parametrizacaoUsca || row.mesAnoBateria) && (
-                          <div className="text-slate-400">
-                            {[row.parametrizacaoUsca, row.mesAnoBateria]
-                              .filter(Boolean)
-                              .join(' · ')}
-                          </div>
-                        )}
-                      </td>
-                      <td className="px-4 py-2.5 text-[11px] text-slate-600 dark:text-slate-300">
-                        <div className="max-w-[170px] truncate font-medium text-slate-700 dark:text-slate-200">
-                          {row.tecnico || '—'}
-                        </div>
-                        {(row.dataExecucao || row.cronogramaTestesCarga) && (
-                          <div className="font-mono text-slate-400 tabular-nums">
-                            {row.dataExecucao || row.cronogramaTestesCarga}
-                          </div>
-                        )}
-                      </td>
-                      <td className="max-w-[240px] px-4 py-2.5">
-                        <p className="line-clamp-2 text-[11px] text-slate-600 dark:text-slate-300">
-                          {obs || '—'}
-                        </p>
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-2.5 text-right">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditing({
-                              index,
-                              draft: {
-                                ...row,
-                                statusGmg: getStatusGmg(row),
-                                statusAtualFunc: getStatusGmg(row),
-                                statusAlarmistica: getStatusAlarmistica(row),
-                                statusAtualAlarmistica: getStatusAlarmistica(row),
-                                observacaoGeral: getObsLabel(row),
-                              },
-                            });
-                            setAiResult(null);
-                            setAiError(null);
-                          }}
-                          className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-950/50"
-                        >
-                          <Edit3 className="h-3.5 w-3.5" />
-                          Editar
-                        </button>
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
+                    <th className="px-4 py-3">COD / Ativo</th>
+                    <th className="px-4 py-3">Site / Denominação</th>
+                    <th className="px-4 py-3">UF / CM / Município</th>
+                    <th className="px-4 py-3">Status GMG</th>
+                    <th className="px-4 py-3">Bateria de Partida</th>
+                    <th className="px-4 py-3">Validade / Previsão</th>
+                    <th className="px-4 py-3">SC / OS / Data Troca</th>
+                    <th className="px-4 py-3">Observação</th>
+                    <th className="px-4 py-3 text-right">Inspecionar</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                  {filteredWithIndex.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={9}
+                        className="px-4 py-10 text-center text-xs text-slate-500 dark:text-slate-400"
+                      >
+                        Nenhum GMG encontrado para os filtros aplicados.
                       </td>
                     </tr>
-                  );
-                })
+                  ) : (
+                    filteredWithIndex.map(({ row, index, battery }) => {
+                      const statusGmg = getStatusGmg(row);
+                      const funcKind = classifyFuncStatus(statusGmg);
+                      const cmName = getCmLabel(row);
+                      const obs = row.acaoAtualFunc || getObsLabel(row);
+
+                      return (
+                        <tr
+                          key={row.id}
+                          className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40"
+                        >
+                          <td className="whitespace-nowrap px-4 py-2.5">
+                            <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                              {row.cod || '—'}
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {row.ativo || row.tipo || '—'}
+                            </div>
+                          </td>
+                          <td className="px-4 py-2.5">
+                            <div className="font-medium text-slate-900 dark:text-slate-100">
+                              {row.site || '—'}
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {row.denominacaoAtivo ||
+                                [row.sigla, row.kva ? `${row.kva} kVA` : '', row.fabricante]
+                                  .filter(Boolean)
+                                  .join(' · ') ||
+                                '—'}
+                            </div>
+                          </td>
+                          <td className="px-4 py-2.5">
+                            <div className="font-mono text-[11px] font-medium text-slate-700 dark:text-slate-200">
+                              {row.ufTel || row.uf || '—'} ·{' '}
+                              {row.cmSigla ? `${row.cmSigla} (${cmName || '—'})` : cmName || '—'}
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {row.municipio || '—'}
+                            </div>
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5">
+                            <span
+                              className={`inline-flex items-center rounded px-2 py-0.5 text-[11px] font-medium ${
+                                funcKind === 'OK'
+                                  ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                  : funcKind === 'NOK'
+                                    ? 'bg-red-50 text-red-700 dark:bg-red-950/60 dark:text-red-300'
+                                    : 'bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                              }`}
+                            >
+                              {statusGmg || 'Pendente'}
+                            </span>
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 text-[11px] text-slate-700 dark:text-slate-200">
+                            <div className="font-mono font-semibold">
+                              {row.modeloBateria || row.mesAnoBateria || '—'}
+                            </div>
+                            {(row.capacidadeBateria || row.tensaoBateria || row.qtdeBaterias) && (
+                              <div className="font-mono text-slate-500 tabular-nums dark:text-slate-400">
+                                {[
+                                  row.capacidadeBateria ? `${row.capacidadeBateria}Ah` : '',
+                                  row.tensaoBateria ? `${row.tensaoBateria}V` : '',
+                                  row.qtdeBaterias ? `${row.qtdeBaterias}x` : '',
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              </div>
+                            )}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5">
+                            <span
+                              className={`inline-flex items-center rounded px-2 py-0.5 text-[11px] font-semibold ${
+                                battery.validity === 'VENCIDO'
+                                  ? 'bg-red-50 text-red-700 dark:bg-red-950/60 dark:text-red-300'
+                                  : battery.validity === 'A_VENCER'
+                                    ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                                    : battery.validity === 'VALIDO'
+                                      ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                              }`}
+                            >
+                              {row.prazoValidadeBateria ||
+                                formatBatteryValidityLabel(battery.validity)}
+                            </span>
+                            {battery.targetDateStr && (
+                              <div className="mt-0.5 font-mono text-[10.5px] tabular-nums text-slate-500 dark:text-slate-400">
+                                Prev.: {battery.targetDateStr}
+                              </div>
+                            )}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-300">
+                            <div>
+                              {row.solicitacaoCompra ? `SC ${row.solicitacaoCompra}` : '—'}
+                              {row.osSubstituicao || row.numOs
+                                ? ` · OS ${row.osSubstituicao || row.numOs}`
+                                : ''}
+                            </div>
+                            {row.dataTroca && (
+                              <div className="text-emerald-600 dark:text-emerald-400">
+                                Troca: {row.dataTroca}
+                              </div>
+                            )}
+                          </td>
+                          <td className="max-w-[230px] px-4 py-2.5">
+                            <p className="line-clamp-2 text-[11px] text-slate-600 dark:text-slate-300">
+                              {obs || '—'}
+                            </p>
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 text-right">
+                            <button
+                              type="button"
+                              onClick={() => openEditor(index, row)}
+                              className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-950/50"
+                            >
+                              <Edit3 className="h-3.5 w-3.5" />
+                              Editar
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </>
+      ) : (
+        /* Dedicated Screen: Baterias de Partida · Vencimento por Mês */
+        <>
+          {/* Battery KPI Cards */}
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+                <span>Baterias Monitoradas</span>
+                <BatteryCharging className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+              </div>
+              <p className="mt-2 font-display text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                {metrics.totalBateriasUnidades.toLocaleString('pt-BR')}
+              </p>
+              <p className="mt-1 text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                {metrics.total} sites GMG · {metrics.distinctCms} CMs
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setBatteryValidityFilters((prev) =>
+                  prev.length === 1 && prev[0] === 'VENCIDO' ? [] : ['VENCIDO']
+                );
+                setNearDeadlineOnly(false);
+              }}
+              className={`rounded-lg border p-5 text-left transition-colors ${
+                batteryValidityFilters.length === 1 && batteryValidityFilters[0] === 'VENCIDO'
+                  ? 'border-red-500 bg-red-50/40 dark:border-red-600 dark:bg-red-950/20'
+                  : 'border-slate-200 bg-white hover:border-red-300 dark:border-slate-800 dark:bg-slate-900'
+              }`}
+            >
+              <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+                <span>Prazo Vencido</span>
+                <AlertTriangle className="h-4 w-4 text-red-600 dark:text-red-400" />
+              </div>
+              <p className="mt-2 font-display text-2xl font-semibold tabular-nums text-red-600 dark:text-red-400">
+                {metrics.batVencidas.toLocaleString('pt-BR')}
+              </p>
+              <p className="mt-1 text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                Clique para isolar vencidas
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setNearDeadlineOnly((prev) => !prev);
+              }}
+              className={`rounded-lg border p-5 text-left transition-colors ${
+                nearDeadlineOnly
+                  ? 'border-amber-500 bg-amber-50/40 dark:border-amber-600 dark:bg-amber-950/20'
+                  : 'border-slate-200 bg-white hover:border-amber-300 dark:border-slate-800 dark:bg-slate-900'
+              }`}
+            >
+              <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+                <span>Próx. Data Limite / A Vencer</span>
+                <CalendarClock className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+              </div>
+              <p className="mt-2 font-display text-2xl font-semibold tabular-nums text-amber-600 dark:text-amber-400">
+                {metrics.batProximas.toLocaleString('pt-BR')}
+              </p>
+              <p className="mt-1 text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                {metrics.batAVencer} a vencer · janela ≤ 90 dias pendente
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setBatteryStageFilters((prev) =>
+                  prev.length === 1 && prev[0] === 'SUBSTITUIDA' ? [] : ['SUBSTITUIDA']
+                );
+              }}
+              className={`rounded-lg border p-5 text-left transition-colors ${
+                batteryStageFilters.length === 1 && batteryStageFilters[0] === 'SUBSTITUIDA'
+                  ? 'border-emerald-500 bg-emerald-50/40 dark:border-emerald-600 dark:bg-emerald-950/20'
+                  : 'border-slate-200 bg-white hover:border-emerald-300 dark:border-slate-800 dark:bg-slate-900'
+              }`}
+            >
+              <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+                <span>Substituídas / Válidas</span>
+                <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+              </div>
+              <p className="mt-2 font-display text-2xl font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                {metrics.batSubstituidas.toLocaleString('pt-BR')}
+              </p>
+              <p className="mt-1 text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                {metrics.batValidas} válidas · {metrics.batEmExecucao} com OS / entrega
+              </p>
+            </button>
+          </div>
+
+          {/* Dedicated Battery Filters */}
+          <div className="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="relative min-w-[220px] flex-1 sm:max-w-xs">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Buscar site, COD, modelo bateria, SC, OS..."
+                  className="w-full rounded-md border border-slate-200 bg-slate-50 py-1.5 pl-9 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+
+              <MultiSelectFilter
+                variant="toolbar"
+                accent="blue"
+                prefix="Validade"
+                placeholder="Todas"
+                options={[
+                  { value: 'VENCIDO', label: 'Vencido' },
+                  { value: 'A_VENCER', label: 'A vencer' },
+                  { value: 'VALIDO', label: 'Válido' },
+                  { value: 'SEM_PRAZO', label: 'Sem prazo' },
+                ]}
+                selected={batteryValidityFilters}
+                onChange={(next) => setBatteryValidityFilters(next as BatteryValidityKey[])}
+                className="min-w-[155px]"
+              />
+
+              <MultiSelectFilter
+                variant="toolbar"
+                accent="blue"
+                prefix="Tratativa"
+                placeholder="Todas"
+                options={[
+                  { value: 'PENDENTE', label: 'Sem SC / OS' },
+                  { value: 'EM_EXECUCAO', label: 'Com OS / Entregue' },
+                  { value: 'SUBSTITUIDA', label: 'Já substituída' },
+                ]}
+                selected={batteryStageFilters}
+                onChange={(next) => setBatteryStageFilters(next as BatteryStageKey[])}
+                className="min-w-[170px]"
+              />
+
+              <MultiSelectFilter
+                variant="toolbar"
+                accent="blue"
+                prefix="Modelo"
+                placeholder="Todos"
+                options={batteryModels.map((m) => ({ value: m, label: m }))}
+                selected={batteryModelFilters}
+                onChange={setBatteryModelFilters}
+                className="min-w-[140px]"
+              />
+
+              <MultiSelectFilter
+                variant="toolbar"
+                accent="blue"
+                prefix="CM"
+                placeholder="Todos"
+                options={cms.map((c) => ({ value: c, label: c }))}
+                selected={cmFilters}
+                onChange={setCmFilters}
+                className="min-w-[150px]"
+              />
+
+              <button
+                type="button"
+                onClick={() => setNearDeadlineOnly((prev) => !prev)}
+                className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  nearDeadlineOnly
+                    ? 'border-amber-500 bg-amber-50 text-amber-800 dark:border-amber-600 dark:bg-amber-950/60 dark:text-amber-300'
+                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
+                }`}
+              >
+                Vencimento próximo / em atraso
+              </button>
+
+              {hasAnyFilters && (
+                <button
+                  type="button"
+                  onClick={clearAllGmgFilters}
+                  className="text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
+                >
+                  Limpar filtros
+                </button>
               )}
-            </tbody>
-          </table>
-        </div>
-      </div>
+            </div>
+          </div>
+
+          {/* Monthly Expiration Cards Grid */}
+          <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-[11px] font-semibold uppercase tracking-[0.06em] text-slate-500 dark:text-slate-400">
+                  Cronograma por mês · Previsão / Nova Previsão de Troca
+                </p>
+                <h2 className="mt-0.5 font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Sites por mês de vencimento da bateria de partida
+                </h2>
+              </div>
+              {selectedBatteryMonth !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedBatteryMonth('ALL')}
+                  className="text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
+                >
+                  Ver todos os meses
+                </button>
+              )}
+            </div>
+
+            {monthlySchedule.length === 0 ? (
+              <p className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                Nenhum site encontrado para os filtros de bateria selecionados.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+                <button
+                  type="button"
+                  onClick={() => setSelectedBatteryMonth('ALL')}
+                  className={`rounded-lg border p-3 text-left transition-colors ${
+                    selectedBatteryMonth === 'ALL'
+                      ? 'border-blue-600 bg-blue-50/70 dark:border-blue-500 dark:bg-blue-950/40'
+                      : 'border-slate-200 bg-slate-50/50 hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950/60 dark:hover:border-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-xs font-semibold text-slate-800 dark:text-slate-100">
+                    <span>Todos os meses</span>
+                    <Calendar className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                  </div>
+                  <p className="mt-1.5 font-mono text-xl font-bold tabular-nums text-slate-900 dark:text-slate-100">
+                    {filteredWithIndex.length}
+                    <span className="ml-1 text-xs font-normal text-slate-500">sites</span>
+                  </p>
+                  <p className="mt-1 text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                    {metrics.batVencidas} venc. · {metrics.batAVencer} a vencer
+                  </p>
+                </button>
+
+                {monthlySchedule.map((m) => {
+                  const selected = selectedBatteryMonth === m.monthKey;
+                  const hasUrgency = m.vencido > 0 || m.aVencer > 0;
+                  const total = Math.max(1, m.totalSites);
+                  const vencPct = Math.round((m.vencido / total) * 100);
+                  const avPct = Math.round((m.aVencer / total) * 100);
+                  const valPct = Math.max(0, 100 - vencPct - avPct);
+
+                  return (
+                    <button
+                      key={m.monthKey}
+                      type="button"
+                      onClick={() =>
+                        setSelectedBatteryMonth((prev) =>
+                          prev === m.monthKey ? 'ALL' : m.monthKey
+                        )
+                      }
+                      className={`rounded-lg border p-3 text-left transition-colors ${
+                        selected
+                          ? 'border-blue-600 bg-blue-50/70 dark:border-blue-500 dark:bg-blue-950/40'
+                          : hasUrgency
+                            ? 'border-amber-200 bg-white hover:border-amber-400 dark:border-amber-900/60 dark:bg-slate-950 dark:hover:border-amber-700'
+                            : 'border-slate-200 bg-white hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950 dark:hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
+                          {m.label}
+                        </span>
+                        {m.vencido > 0 ? (
+                          <span className="rounded bg-red-50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-red-700 dark:bg-red-950/70 dark:text-red-300">
+                            {m.vencido} venc.
+                          </span>
+                        ) : m.aVencer > 0 ? (
+                          <span className="rounded bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-700 dark:bg-amber-950/70 dark:text-amber-300">
+                            {m.aVencer} a vencer
+                          </span>
+                        ) : (
+                          <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300">
+                            Em dia
+                          </span>
+                        )}
+                      </div>
+
+                      <p className="mt-1.5 font-mono text-xl font-bold tabular-nums text-slate-900 dark:text-slate-100">
+                        {m.totalSites}
+                        <span className="ml-1 text-xs font-normal text-slate-500">
+                          {m.totalSites === 1 ? 'site' : 'sites'} ({m.totalUnits} bat.)
+                        </span>
+                      </p>
+
+                      <div className="mt-2 flex h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                        {vencPct > 0 && (
+                          <div className="bg-red-600" style={{ width: `${vencPct}%` }} />
+                        )}
+                        {avPct > 0 && (
+                          <div className="bg-amber-500" style={{ width: `${avPct}%` }} />
+                        )}
+                        {valPct > 0 && (
+                          <div className="bg-emerald-500" style={{ width: `${valPct}%` }} />
+                        )}
+                      </div>
+
+                      <p className="mt-1.5 text-[10.5px] tabular-nums text-slate-500 dark:text-slate-400">
+                        {m.substituidas} trocadas · {m.semOs} sem OS
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Monthly Sites Detail Table */}
+          <div className="rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+              <div>
+                <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Acompanhamento de Baterias de Partida{' '}
+                  {selectedBatteryMonth !== 'ALL'
+                    ? `· ${formatMonthKeyLabel(selectedBatteryMonth)}`
+                    : '· Todos os meses'}
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {monthlyBatteryRows.length.toLocaleString('pt-BR')} sites ordenados por urgência e
+                  data limite de troca
+                </p>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[980px] border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
+                    <th className="px-4 py-3">Site / COD / Ativo</th>
+                    <th className="px-4 py-3">UF / CM / Município</th>
+                    <th className="px-4 py-3">Modelo / Cap. / Qtde</th>
+                    <th className="px-4 py-3">Instalação / Fabr.</th>
+                    <th className="px-4 py-3">Prazo Validade</th>
+                    <th className="px-4 py-3">Previsão / Nova Prev.</th>
+                    <th className="px-4 py-3">SC / OS / Data Troca</th>
+                    <th className="px-4 py-3">Observação</th>
+                    <th className="px-4 py-3 text-right">Editar</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                  {monthlyBatteryRows.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={9}
+                        className="px-4 py-10 text-center text-xs text-slate-500 dark:text-slate-400"
+                      >
+                        Nenhum site encontrado para este mês e filtros.
+                      </td>
+                    </tr>
+                  ) : (
+                    monthlyBatteryRows.map(({ row, index, battery }) => {
+                      const cmName = getCmLabel(row);
+                      const obs = getObsLabel(row);
+                      return (
+                        <tr
+                          key={row.id}
+                          className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40"
+                        >
+                          <td className="px-4 py-2.5">
+                            <div className="font-medium text-slate-900 dark:text-slate-100">
+                              {row.site || '—'}
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                              {row.cod}
+                              {row.ativo ? ` · ${row.ativo}` : ''}
+                            </div>
+                          </td>
+                          <td className="px-4 py-2.5">
+                            <div className="font-mono text-[11px] font-medium text-slate-700 dark:text-slate-200">
+                              {row.ufTel || row.uf || '—'} ·{' '}
+                              {row.cmSigla ? `${row.cmSigla} (${cmName || '—'})` : cmName || '—'}
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {row.municipio || '—'}
+                            </div>
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 font-mono text-[11px] tabular-nums text-slate-700 dark:text-slate-200">
+                            <div className="font-semibold">{row.modeloBateria || '—'}</div>
+                            <div className="text-slate-500 dark:text-slate-400">
+                              {row.capacidadeBateria ? `${row.capacidadeBateria}Ah` : '—'} ·{' '}
+                              {row.tensaoBateria ? `${row.tensaoBateria}V` : '—'} · {battery.qty} un.
+                            </div>
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-300">
+                            <div>Inst: {row.dataInstalacaoBateria || '—'}</div>
+                            <div className="text-slate-400">
+                              Fab: {row.dataFabricacaoBateria || '—'}
+                            </div>
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5">
+                            <span
+                              className={`inline-flex items-center rounded px-2 py-0.5 text-[11px] font-semibold ${
+                                battery.validity === 'VENCIDO'
+                                  ? 'bg-red-50 text-red-700 dark:bg-red-950/60 dark:text-red-300'
+                                  : battery.validity === 'A_VENCER'
+                                    ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                                    : battery.validity === 'VALIDO'
+                                      ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                              }`}
+                            >
+                              {row.prazoValidadeBateria ||
+                                formatBatteryValidityLabel(battery.validity)}
+                            </span>
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 font-mono text-[11px] tabular-nums">
+                            <div className="font-semibold text-slate-800 dark:text-slate-200">
+                              {row.novaPrevisaoTroca || row.previsaoTroca || battery.targetDateStr || '—'}
+                              {battery.isEstimatedDate && (
+                                <span className="ml-1 text-[10px] font-normal text-slate-400">
+                                  (est.)
+                                </span>
+                              )}
+                            </div>
+                            {battery.stage === 'SUBSTITUIDA' ? (
+                              <div className="text-[10.5px] text-emerald-600 dark:text-emerald-400">
+                                Substituída
+                              </div>
+                            ) : battery.daysToDeadline !== null ? (
+                              <div
+                                className={`text-[10.5px] ${
+                                  battery.daysToDeadline < 0
+                                    ? 'font-semibold text-red-600 dark:text-red-400'
+                                    : battery.daysToDeadline <= 90
+                                      ? 'font-semibold text-amber-600 dark:text-amber-400'
+                                      : 'text-slate-400'
+                                }`}
+                              >
+                                {battery.daysToDeadline < 0
+                                  ? `Limite há ${Math.abs(battery.daysToDeadline)}d`
+                                  : battery.daysToDeadline === 0
+                                    ? 'Vence hoje'
+                                    : `Faltam ${battery.daysToDeadline}d`}
+                              </div>
+                            ) : null}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-300">
+                            <div>SC: {row.solicitacaoCompra || '—'}</div>
+                            <div>OS: {row.osSubstituicao || row.numOs || '—'}</div>
+                            {row.dataTroca && (
+                              <div className="font-semibold text-emerald-600 dark:text-emerald-400">
+                                Troca: {row.dataTroca}
+                              </div>
+                            )}
+                          </td>
+                          <td className="max-w-[220px] px-4 py-2.5">
+                            <p className="line-clamp-2 text-[11px] text-slate-600 dark:text-slate-300">
+                              {obs || '—'}
+                            </p>
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 text-right">
+                            <button
+                              type="button"
+                              onClick={() => openEditor(index, row)}
+                              className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-950/50"
+                            >
+                              <Edit3 className="h-3.5 w-3.5" />
+                              Editar
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </>
+      )}
 
       {/* GMG Inspector & Editor Modal */}
       {editing && (
@@ -691,12 +1586,12 @@ export function GmgTab({
                   GMG {editing.draft.cod} — {editing.draft.site}
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  {editing.draft.sigla || '—'} · CM{' '}
+                  {editing.draft.ativo || editing.draft.sigla || '—'} · CM{' '}
                   {editing.draft.cmSigla
                     ? `${editing.draft.cmSigla} (${getCmLabel(editing.draft) || '—'})`
                     : getCmLabel(editing.draft) || '—'}{' '}
                   · {editing.draft.municipio} ({editing.draft.uf})
-                  {editing.draft.endereco ? ` · ${editing.draft.endereco}` : ''}
+                  {editing.draft.denominacaoAtivo ? ` · ${editing.draft.denominacaoAtivo}` : ''}
                 </p>
               </div>
               <button
@@ -716,22 +1611,23 @@ export function GmgTab({
                 </p>
               </div>
               <div>
-                <span className="text-slate-500">Tanque / Grade</span>
+                <span className="text-slate-500">Modelo Bateria</span>
                 <p className="font-mono font-medium text-slate-900 dark:text-slate-100">
-                  {editing.draft.capacidadeTanque || '—'} L / {editing.draft.gradeProtecao || '—'}
+                  {editing.draft.modeloBateria || '—'}
                 </p>
               </div>
               <div>
-                <span className="text-slate-500">Horímetro / Bateria</span>
+                <span className="text-slate-500">Banco (Ah / V / Qtd)</span>
                 <p className="font-mono font-medium text-slate-900 dark:text-slate-100">
-                  {editing.draft.horimetro || '—'} / {editing.draft.mesAnoBateria || '—'}
+                  {editing.draft.capacidadeBateria || '—'}Ah / {editing.draft.tensaoBateria || '—'}V
+                  / {editing.draft.qtdeBaterias || '1'}x
                 </p>
               </div>
               <div>
-                <span className="text-slate-500">Fabricante / Ativação</span>
-                <p className="font-medium text-slate-900 dark:text-slate-100">
-                  {editing.draft.fabricante || '—'}
-                  {editing.draft.anoAtivacao ? ` (${editing.draft.anoAtivacao})` : ''}
+                <span className="text-slate-500">Instalação / Fabr.</span>
+                <p className="font-mono font-medium text-slate-900 dark:text-slate-100">
+                  {editing.draft.dataInstalacaoBateria || '—'} /{' '}
+                  {editing.draft.dataFabricacaoBateria || '—'}
                 </p>
               </div>
             </div>
@@ -766,39 +1662,36 @@ export function GmgTab({
 
               <label className="text-xs">
                 <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                  STATUS ALARMÍSTICA
+                  PRAZO DE VALIDADE (BATERIA)
                 </span>
                 <select
-                  value={getStatusAlarmistica(editing.draft)}
+                  value={editing.draft.prazoValidadeBateria || ''}
                   onChange={(e) =>
                     setEditing({
                       ...editing,
-                      draft: {
-                        ...editing.draft,
-                        statusAlarmistica: e.target.value,
-                        statusAtualAlarmistica: e.target.value,
-                      },
+                      draft: { ...editing.draft, prazoValidadeBateria: e.target.value },
                     })
                   }
                   className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
                 >
-                  <option value="">Pendente</option>
-                  <option value="OK">OK</option>
-                  <option value="NOK">NOK</option>
+                  <option value="">Não informado</option>
+                  <option value="VÁLIDO">VÁLIDO</option>
+                  <option value="A VENCER">A VENCER</option>
+                  <option value="VENCIDO">VENCIDO</option>
                 </select>
               </label>
 
               <label className="text-xs">
                 <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                  FALHA
+                  MODELO DA BATERIA
                 </span>
                 <input
                   type="text"
-                  value={editing.draft.falha}
+                  value={editing.draft.modeloBateria || ''}
                   onChange={(e) =>
                     setEditing({
                       ...editing,
-                      draft: { ...editing.draft, falha: e.target.value },
+                      draft: { ...editing.draft, modeloBateria: e.target.value },
                     })
                   }
                   className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
@@ -807,15 +1700,15 @@ export function GmgTab({
 
               <label className="text-xs">
                 <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                  TÉCNICO
+                  QTDE DE BATERIAS
                 </span>
                 <input
                   type="text"
-                  value={editing.draft.tecnico}
+                  value={editing.draft.qtdeBaterias || ''}
                   onChange={(e) =>
                     setEditing({
                       ...editing,
-                      draft: { ...editing.draft, tecnico: e.target.value },
+                      draft: { ...editing.draft, qtdeBaterias: e.target.value },
                     })
                   }
                   className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
@@ -824,15 +1717,15 @@ export function GmgTab({
 
               <label className="text-xs">
                 <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                  HORÍMETRO
+                  PREVISÃO DE TROCA (DD/MM/AAAA)
                 </span>
                 <input
                   type="text"
-                  value={editing.draft.horimetro}
+                  value={editing.draft.previsaoTroca || ''}
                   onChange={(e) =>
                     setEditing({
                       ...editing,
-                      draft: { ...editing.draft, horimetro: e.target.value },
+                      draft: { ...editing.draft, previsaoTroca: e.target.value },
                     })
                   }
                   className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
@@ -841,15 +1734,15 @@ export function GmgTab({
 
               <label className="text-xs">
                 <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                  MÊS/ANO BATERIA GMG
+                  NOVA PREVISÃO (DD/MM/AAAA)
                 </span>
                 <input
                   type="text"
-                  value={editing.draft.mesAnoBateria}
+                  value={editing.draft.novaPrevisaoTroca || ''}
                   onChange={(e) =>
                     setEditing({
                       ...editing,
-                      draft: { ...editing.draft, mesAnoBateria: e.target.value },
+                      draft: { ...editing.draft, novaPrevisaoTroca: e.target.value },
                     })
                   }
                   className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
@@ -858,15 +1751,15 @@ export function GmgTab({
 
               <label className="text-xs">
                 <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                  PARAMETRIZAÇÃO DA USCA
+                  SOLICITAÇÃO DE COMPRA (SC)
                 </span>
                 <input
                   type="text"
-                  value={editing.draft.parametrizacaoUsca}
+                  value={editing.draft.solicitacaoCompra || ''}
                   onChange={(e) =>
                     setEditing({
                       ...editing,
-                      draft: { ...editing.draft, parametrizacaoUsca: e.target.value },
+                      draft: { ...editing.draft, solicitacaoCompra: e.target.value },
                     })
                   }
                   className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
@@ -875,15 +1768,19 @@ export function GmgTab({
 
               <label className="text-xs">
                 <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                  ESTADO DO SENSOR DE ÓLEO/ÁGUA
+                  OS DA SUBSTITUIÇÃO
                 </span>
                 <input
                   type="text"
-                  value={editing.draft.sensorOleoAgua}
+                  value={editing.draft.osSubstituicao || editing.draft.numOs || ''}
                   onChange={(e) =>
                     setEditing({
                       ...editing,
-                      draft: { ...editing.draft, sensorOleoAgua: e.target.value },
+                      draft: {
+                        ...editing.draft,
+                        osSubstituicao: e.target.value,
+                        numOs: e.target.value,
+                      },
                     })
                   }
                   className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
@@ -892,15 +1789,15 @@ export function GmgTab({
 
               <label className="text-xs">
                 <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                  CRONOGRAMA TESTES CARGA
+                  DATA DA TROCA (DD/MM/AAAA)
                 </span>
                 <input
                   type="text"
-                  value={editing.draft.cronogramaTestesCarga}
+                  value={editing.draft.dataTroca || ''}
                   onChange={(e) =>
                     setEditing({
                       ...editing,
-                      draft: { ...editing.draft, cronogramaTestesCarga: e.target.value },
+                      draft: { ...editing.draft, dataTroca: e.target.value },
                     })
                   }
                   className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
@@ -909,15 +1806,15 @@ export function GmgTab({
 
               <label className="text-xs">
                 <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                  DATA EXECUÇÃO
+                  DATA INSTALAÇÃO BATERIA
                 </span>
                 <input
                   type="text"
-                  value={editing.draft.dataExecucao}
+                  value={editing.draft.dataInstalacaoBateria || ''}
                   onChange={(e) =>
                     setEditing({
                       ...editing,
-                      draft: { ...editing.draft, dataExecucao: e.target.value },
+                      draft: { ...editing.draft, dataInstalacaoBateria: e.target.value },
                     })
                   }
                   className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"

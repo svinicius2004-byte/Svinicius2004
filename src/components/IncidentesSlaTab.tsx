@@ -14,8 +14,17 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { classifyPrazo, EMPTY_VALUE, toggleItem } from '../hooks/useIncidentesFilters';
-import type { IncidenteRecord } from '../types/operations';
+import type { EquipeRecord, IncidenteRecord } from '../types/operations';
 import { exportRowsToCsv, parseBrDateTime } from '../utils/parsers';
+import {
+  buildCmEquipeIndex,
+  classifyEquipeStatus,
+  DEFAULT_EQUIPE_STATUS_FILTERS,
+  normalizeEquipeMatchKey,
+  type EquipeStatusCategory,
+} from '../utils/equipeStatus';
+import { BrazilGoogleMapCard } from './BrazilGoogleMapCard';
+import { EquipeStatusFilterBar } from './EquipeStatusFilterBar';
 import { MultiSelectFilter } from './MultiSelectFilter';
 
 type DateFilterMode = 'month' | 'days' | 'period';
@@ -95,9 +104,11 @@ function formatPctBr(value: number): string {
 
 export function IncidentesSlaTab({
   rows,
+  equipes = [],
   onUploadFile,
 }: {
   rows: IncidenteRecord[];
+  equipes?: EquipeRecord[];
   onUploadFile: (file: File) => Promise<void>;
 }) {
   const parsedRows = useMemo<ParsedSlaRow[]>(() => {
@@ -168,6 +179,9 @@ export function IncidentesSlaTab({
   );
   const [cmFilters, setCmFilters] = useState<string[]>([]);
   const [tipoAlarmeFilters, setTipoAlarmeFilters] = useState<string[]>([]);
+  const [equipeStatusFilters, setEquipeStatusFilters] = useState<EquipeStatusCategory[]>(
+    DEFAULT_EQUIPE_STATUS_FILTERS
+  );
   const [slaScope, setSlaScope] = useState<SlaScopeMode>('ALL');
   const [selectedHour, setSelectedHour] = useState<number | null>(null);
   const [hoveredHour, setHoveredHour] = useState<number | null>(null);
@@ -646,6 +660,175 @@ export function IncidentesSlaTab({
 
   const topCriticalCross = cmAlarmeCrossRows[0] || null;
 
+  const equipeStatusCounts = useMemo(() => {
+    const selectedUfSet = new Set(ufFilters.map((u) => u.trim().toUpperCase()));
+    const counts: Record<EquipeStatusCategory, number> = {
+      ATIVO: 0,
+      ATESTADO: 0,
+      A_CONTRATAR: 0,
+      NOVA_VAGA: 0,
+    };
+    for (const eq of equipes) {
+      const uf = (eq.uf || '').trim().toUpperCase();
+      if (selectedUfSet.size > 0 && uf && !selectedUfSet.has(uf)) continue;
+      const cat = classifyEquipeStatus(eq);
+      if (cat !== 'INATIVO') counts[cat] += 1;
+    }
+    return counts;
+  }, [equipes, ufFilters]);
+
+  const cmEquipeStats = useMemo(() => {
+    const selectedUfSet = new Set(ufFilters.map((u) => u.trim().toUpperCase()));
+    const { resolveBucket } = buildCmEquipeIndex(
+      equipes,
+      selectedUfSet,
+      equipeStatusFilters
+    );
+
+    const cmAgg = new Map<
+      string,
+      { cm: string; uf: string; total: number; fora: number; dentro: number }
+    >();
+
+    for (const item of dimensionRowsWithHour) {
+      if (slaScope === 'FORA' && item.prazoClass !== 'FORA') continue;
+      if (slaScope === 'PRAZO' && item.prazoClass !== 'PRAZO') continue;
+      const cmRaw = item.cm;
+      if (!cmRaw || cmRaw === EMPTY_VALUE) continue;
+      let cur = cmAgg.get(cmRaw);
+      if (!cur) {
+        cur = {
+          cm: cmRaw,
+          uf: item.uf !== EMPTY_VALUE ? item.uf : '',
+          total: 0,
+          fora: 0,
+          dentro: 0,
+        };
+        cmAgg.set(cmRaw, cur);
+      }
+      cur.total += 1;
+      if (item.prazoClass === 'FORA') cur.fora += 1;
+      else if (item.prazoClass === 'PRAZO') cur.dentro += 1;
+    }
+
+    const byCmName = new Map<
+      string,
+      {
+        cm: string;
+        uf: string;
+        total: number;
+        fora: number;
+        dentro: number;
+        lossPct: number;
+        ativo: number;
+        atestado: number;
+        aContratar: number;
+        novaVaga: number;
+        personnel: number;
+        vacancies: number;
+        selectedTotal: number;
+        hasEquipeBase: boolean;
+        foraPerTech: number | null;
+        eventsPerTech: number | null;
+      }
+    >();
+
+    const rowsList = Array.from(cmAgg.values())
+      .map((acc) => {
+        const bucket = resolveBucket(acc.cm);
+        const personnel = bucket?.selectedPersonnelCount || 0;
+        const vacancies = bucket?.selectedVacancyCount || 0;
+        const selectedTotal = bucket?.selectedTotalCount || 0;
+        const classified = acc.fora + acc.dentro;
+        const lossPct = classified > 0 ? (acc.fora / classified) * 100 : 0;
+
+        const rowObj = {
+          cm: acc.cm,
+          uf: acc.uf || bucket?.uf || '',
+          total: acc.total,
+          fora: acc.fora,
+          dentro: acc.dentro,
+          lossPct,
+          ativo: bucket?.ativoCount || 0,
+          atestado: bucket?.atestadoCount || 0,
+          aContratar: bucket?.aContratarCount || 0,
+          novaVaga: bucket?.novaVagaCount || 0,
+          personnel,
+          vacancies,
+          selectedTotal,
+          hasEquipeBase: Boolean(bucket),
+          foraPerTech: selectedTotal > 0 ? acc.fora / selectedTotal : null,
+          eventsPerTech: selectedTotal > 0 ? acc.total / selectedTotal : null,
+        };
+        byCmName.set(acc.cm, rowObj);
+        return rowObj;
+      })
+      .sort(
+        (a, b) =>
+          b.fora - a.fora ||
+          (b.foraPerTech ?? -1) - (a.foraPerTech ?? -1) ||
+          b.total - a.total
+      );
+
+    // Also resolve for matrix rows in case slaScope/hour differs
+    const getTeamInfoForCm = (cmName: string) => {
+      const existing = byCmName.get(cmName);
+      if (existing) return existing;
+      const bucket = resolveBucket(cmName);
+      if (!bucket) return null;
+      return {
+        cm: cmName,
+        uf: bucket.uf,
+        total: 0,
+        fora: 0,
+        dentro: 0,
+        lossPct: 0,
+        ativo: bucket.ativoCount,
+        atestado: bucket.atestadoCount,
+        aContratar: bucket.aContratarCount,
+        novaVaga: bucket.novaVagaCount,
+        personnel: bucket.selectedPersonnelCount,
+        vacancies: bucket.selectedVacancyCount,
+        selectedTotal: bucket.selectedTotalCount,
+        hasEquipeBase: true,
+        foraPerTech: null,
+        eventsPerTech: null,
+      };
+    };
+
+    const maxTeamCapacity = Math.max(1, ...rowsList.map((r) => r.selectedTotal));
+    const totalPersonnel = rowsList.reduce((acc, r) => acc + r.personnel, 0);
+    const totalVacancies = rowsList.reduce((acc, r) => acc + r.vacancies, 0);
+    const matchedFora = rowsList.reduce((acc, r) => (r.selectedTotal > 0 ? acc + r.fora : acc), 0);
+    const matchedSelectedTotal = rowsList.reduce(
+      (acc, r) => (r.selectedTotal > 0 ? acc + r.selectedTotal : acc),
+      0
+    );
+
+    return {
+      rows: rowsList,
+      maxTeamCapacity,
+      totalPersonnel,
+      totalVacancies,
+      overallForaPerTech: matchedSelectedTotal > 0 ? matchedFora / matchedSelectedTotal : null,
+      getTeamInfoForCm,
+    };
+  }, [equipes, ufFilters, equipeStatusFilters, dimensionRowsWithHour, slaScope]);
+
+  const locationBubbles = useMemo(() => {
+    const map = new Map<string, { uf: string; localidade: string; count: number }>();
+    for (const item of detailRows) {
+      const uf = (item.row.uf || '').trim();
+      const localidade = (item.row.localidadeNome || '').trim();
+      if (!localidade) continue;
+      const key = `${uf}|${localidade}`;
+      const cur = map.get(key) || { uf, localidade, count: 0 };
+      cur.count += 1;
+      map.set(key, cur);
+    }
+    return Array.from(map.entries()).map(([key, val]) => ({ key, ...val }));
+  }, [detailRows]);
+
   const activePeriodSummary = useMemo(() => {
     if (filterMode === 'month') {
       return selectedMonth === 'ALL' || !selectedMonth
@@ -981,6 +1164,21 @@ export function IncidentesSlaTab({
             )}
           </div>
         </div>
+
+        {/* Equipe Status Filter Row */}
+        {equipes.length > 0 && (
+          <div className="mt-3 border-t border-slate-100 pt-3 dark:border-slate-800">
+            <EquipeStatusFilterBar
+              compact
+              selected={equipeStatusFilters}
+              onChange={(next) => {
+                setEquipeStatusFilters(next);
+                setPage(1);
+              }}
+              counts={equipeStatusCounts}
+            />
+          </div>
+        )}
 
         {/* Dynamic Date Controls */}
         <div className="mt-3 border-t border-slate-100 pt-3 dark:border-slate-800">
@@ -1744,6 +1942,7 @@ export function IncidentesSlaTab({
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                     {cmHourMatrix.rows.map((cmRow) => {
                       const cmActive = cmFilters.includes(cmRow.cm);
+                      const teamInfo = cmEquipeStats.getTeamInfoForCm(cmRow.cm);
                       return (
                         <tr
                           key={cmRow.cm}
@@ -1753,22 +1952,44 @@ export function IncidentesSlaTab({
                               : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/30'
                           }
                         >
-                          <td className="max-w-[130px] truncate py-1 pr-2">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setCmFilters((prev) => toggleItem(prev, cmRow.cm));
-                                setPage(1);
-                              }}
-                              title={`Filtrar CM: ${cmRow.cm}`}
-                              className={`w-full truncate text-left text-[11px] font-medium ${
-                                cmActive
-                                  ? 'font-semibold text-blue-700 dark:text-blue-300'
-                                  : 'text-slate-700 hover:text-slate-900 dark:text-slate-200'
-                              }`}
-                            >
-                              {cmRow.cm}
-                            </button>
+                          <td className="max-w-[175px] py-1 pr-2">
+                            <div className="flex items-center justify-between gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCmFilters((prev) => toggleItem(prev, cmRow.cm));
+                                  setPage(1);
+                                }}
+                                title={`Filtrar CM: ${cmRow.cm}`}
+                                className={`min-w-0 flex-1 truncate text-left text-[11px] font-medium ${
+                                  cmActive
+                                    ? 'font-semibold text-blue-700 dark:text-blue-300'
+                                    : 'text-slate-700 hover:text-slate-900 dark:text-slate-200'
+                                }`}
+                              >
+                                {cmRow.cm}
+                              </button>
+                              {teamInfo && (teamInfo.personnel > 0 || teamInfo.vacancies > 0) && (
+                                <span className="inline-flex shrink-0 items-center gap-0.5 font-mono text-[9px] font-bold tabular-nums">
+                                  {teamInfo.personnel > 0 && (
+                                    <span
+                                      className="rounded bg-blue-700 px-1 py-0.5 leading-none text-white"
+                                      title={`Ativos/Atestado: ${teamInfo.personnel}`}
+                                    >
+                                      {teamInfo.personnel}
+                                    </span>
+                                  )}
+                                  {teamInfo.vacancies > 0 && (
+                                    <span
+                                      className="rounded bg-violet-700 px-1 py-0.5 leading-none text-white"
+                                      title={`Vagas: ${teamInfo.vacancies}`}
+                                    >
+                                      +{teamInfo.vacancies}
+                                    </span>
+                                  )}
+                                </span>
+                              )}
+                            </div>
                           </td>
 
                           {cmRow.cells.map((cell, hour) => {
@@ -1958,6 +2179,166 @@ export function IncidentesSlaTab({
           )}
         </div>
       </div>
+
+      {/* Equipes x Perda de SLA por CM (Blue active boxes vs Violet vacancy boxes) */}
+      {equipes.length > 0 && (
+        <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                Capacidade de Equipes × Perda de SLA por CM
+                {selectedHour !== null ? ` · ${String(selectedHour).padStart(2, '0')}h` : ''}
+              </p>
+              <h3 className="mt-0.5 font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                Equipes por status e impacto na perda de SLA
+              </h3>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-mono font-semibold tabular-nums text-blue-700 dark:text-blue-400">
+                <span className="h-2.5 w-2.5 rounded-xs bg-blue-700" />
+                {cmEquipeStats.totalPersonnel} ativos/atestado
+              </span>
+              <span className="inline-flex items-center gap-1.5 font-mono font-semibold tabular-nums text-violet-700 dark:text-violet-400">
+                <span className="h-2.5 w-2.5 rounded-xs bg-violet-700" />
+                {cmEquipeStats.totalVacancies} vagas
+              </span>
+              {cmEquipeStats.overallForaPerTech !== null && (
+                <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                  Média:{' '}
+                  <strong className="text-red-600 dark:text-red-400">
+                    {cmEquipeStats.overallForaPerTech.toFixed(2).replace('.', ',')} perdas/téc.
+                  </strong>
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="mb-4 rounded-lg border border-slate-100 bg-slate-50/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/60">
+            <EquipeStatusFilterBar
+              compact
+              selected={equipeStatusFilters}
+              onChange={(next) => {
+                setEquipeStatusFilters(next);
+                setPage(1);
+              }}
+              counts={equipeStatusCounts}
+            />
+          </div>
+
+          {cmEquipeStats.rows.length === 0 ? (
+            <p className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+              Nenhum CM encontrado para os filtros aplicados.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+              {cmEquipeStats.rows.map((r) => {
+                const isSelected = cmFilters.includes(r.cm);
+                const persPct =
+                  cmEquipeStats.maxTeamCapacity > 0
+                    ? (r.personnel / cmEquipeStats.maxTeamCapacity) * 100
+                    : 0;
+                const vacPct =
+                  cmEquipeStats.maxTeamCapacity > 0
+                    ? (r.vacancies / cmEquipeStats.maxTeamCapacity) * 100
+                    : 0;
+
+                return (
+                  <button
+                    key={`sla_team_${r.cm}`}
+                    type="button"
+                    onClick={() => {
+                      setCmFilters((prev) => toggleItem(prev, r.cm));
+                      setPage(1);
+                    }}
+                    className={`rounded-lg border p-3 text-left transition-colors ${
+                      isSelected
+                        ? 'border-blue-500 bg-blue-50/60 dark:border-blue-500 dark:bg-blue-950/30'
+                        : 'border-slate-200/80 bg-white hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950/40 dark:hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        {r.cm}
+                        {r.uf ? ` · ${r.uf}` : ''}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {r.personnel > 0 && (
+                          <span className="rounded bg-blue-700 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums text-white">
+                            {r.personnel}
+                          </span>
+                        )}
+                        {r.vacancies > 0 && (
+                          <span className="rounded bg-violet-700 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums text-white">
+                            +{r.vacancies}
+                          </span>
+                        )}
+                        {!r.hasEquipeBase && (
+                          <span className="text-[10px] text-slate-400">Sem base</span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="mt-2 flex h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                      {persPct > 0 && (
+                        <div className="h-full bg-blue-700" style={{ width: `${persPct}%` }} />
+                      )}
+                      {vacPct > 0 && (
+                        <div className="h-full bg-violet-700" style={{ width: `${vacPct}%` }} />
+                      )}
+                    </div>
+
+                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] tabular-nums">
+                      <span className="font-mono font-semibold text-red-600 dark:text-red-400">
+                        {r.fora} fora / {r.total} ({formatPctBr(r.lossPct)})
+                      </span>
+                      <span className="font-mono text-slate-600 dark:text-slate-300">
+                        {r.foraPerTech !== null
+                          ? `${r.foraPerTech.toFixed(2).replace('.', ',')} perdas/téc.`
+                          : '—'}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Geographic Map synced with SLA & Team Status filters */}
+      <BrazilGoogleMapCard
+        localities={locationBubbles}
+        equipes={equipes}
+        selectedUfs={ufFilters}
+        selectedLocalidades={[]}
+        selectedCms={cmFilters}
+        selectedEquipeStatuses={equipeStatusFilters}
+        onChangeEquipeStatuses={(next) => {
+          setEquipeStatusFilters(next);
+          setPage(1);
+        }}
+        onSelectUf={(uf) => {
+          setUfFilters((prev) => toggleItem(prev, uf));
+          setSelectedHour(null);
+          setPage(1);
+        }}
+        onSelectLocalidade={() => {}}
+        onSelectCm={(cm) => {
+          const targetNorm = normalizeEquipeMatchKey(cm);
+          const canonical = availableCms.find((c) => normalizeEquipeMatchKey(c) === targetNorm);
+          if (!canonical) return;
+          setCmFilters((prev) => toggleItem(prev, canonical));
+          setSelectedHour(null);
+          setPage(1);
+        }}
+        onClearLocation={() => {
+          setUfFilters([]);
+          setCmFilters([]);
+          setSelectedHour(null);
+          setPage(1);
+        }}
+      />
 
       {/* Cross-Correlation Summary Table: CM x Tipo de Alarme x Horário Pico */}
       <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">

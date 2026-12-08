@@ -158,6 +158,21 @@ export interface GmgRecord {
   obsAtualAlarmistica: string;
   acaoAtualAlarmistica: string;
   dataPrevCorretivaAlarm: string;
+  // Asset & Starter Battery (Bateria de Partida) fields from updated GMG base
+  ativo?: string;
+  denominacaoAtivo?: string;
+  dataInstalacaoBateria?: string;
+  modeloBateria?: string;
+  capacidadeBateria?: string;
+  tensaoBateria?: string;
+  dataFabricacaoBateria?: string;
+  prazoValidadeBateria?: string;
+  qtdeBaterias?: string;
+  solicitacaoCompra?: string;
+  previsaoTroca?: string;
+  novaPrevisaoTroca?: string;
+  osSubstituicao?: string;
+  dataTroca?: string;
 }
 
 export type DatasetRowMap = {
