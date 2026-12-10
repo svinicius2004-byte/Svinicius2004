@@ -32,13 +32,9 @@ import { useIncidentesFilters } from './hooks/useIncidentesFilters';
 import {
   ensureUserWorkspace,
   getBaseSourceHash,
-  getLegacyPersonalWorkspaceId,
-  isOperatorAdminEmail,
   loadDatasetRowsFromCloud,
   makeEditedSourceHash,
-  readDatasetMetaFromCloud,
   saveDatasetToCloud,
-  SHARED_WORKSPACE_ID,
   subscribeWorkspaceCloudState,
   updateDatasetRowInCloud,
   updateWorkspaceAutoSync,
@@ -85,13 +81,8 @@ const EMPTY_DATASETS: AllDatasetsState = {
   gmg: { headers: [], rows: [], hash: '', fileName: '' },
 };
 
-const LEGACY_CLEARED_EQUIPES_HASH =
-  '605e29090bfa72c989e3300a9e550275b9799c5ec0adf10af3aff5710e983d07';
-
-const LEGACY_BUNDLED_GMG_HASHES = new Set([
-  '92e8dd0b018f2bedac50a62cc661426456ad12f646bf350be09b37d116e92fd7',
-  '337307bf8e7cb929715de832e00c8ad8c4776a1b2e4711992c2957738b11183e',
-]);
+const ZEROED_DATASET_HASH = 'empty:zeroed';
+const CLOUD_RESET_CUTOFF_MS = Date.parse('2026-12-10T00:15:10Z');
 
 type AppTabKey = DatasetKey | 'incidentes_analise' | 'incidentes_sla' | 'analise_ia';
 
@@ -326,48 +317,26 @@ export default function App() {
     }
   }, [darkMode]);
 
-  const fetchSingleSourceFromServer = useCallback(async <K extends DatasetKey>(key: K) => {
-    const res = await fetch(`/api/sources/file/${key}`);
-    if (!res.ok) {
-      throw new Error(`Falha ao carregar arquivo fonte de ${key}`);
-    }
-    const json = (await res.json()) as {
-      key: K;
-      fileName: string;
-      hash: string;
-      mtimeMs?: number;
-      contentBase64: string;
-    };
-    const bytes = base64ToUint8Array(json.contentBase64);
-    const parsed = parseDatasetBytes(key, bytes);
-    return {
-      headers: parsed.headers,
-      rows: parsed.rows,
-      hash: json.hash,
-      fileName: json.fileName,
-      sourceType: 'local_file',
-      savedAtMs: json.mtimeMs || 0,
-    } satisfies LocalDatasetState<K>;
-  }, []);
-
   const loadAllLocalSources = useCallback(async () => {
     setLoadingLocal(true);
     try {
-      const [manifestRes, latestRes, eq, inc, gmg, cEq, cInc, cGmg] = await Promise.all([
-        fetch('/api/sources/manifest').then((r) => r.json()),
+      const [manifestRes, latestRes, cEq, cInc, cGmg] = await Promise.all([
+        fetch('/api/sources/manifest')
+          .then(
+            (r) =>
+              (r.ok ? r.json() : { sources: undefined }) as Promise<{
+                sources?: Partial<Record<DatasetKey, SourceManifestItem>>;
+              }>
+          )
+          .catch(() => ({ sources: undefined })),
         fetch('/api/sources/latest')
           .then((r) => (r.ok ? r.json() : { latest: {} }))
           .catch(() => ({ latest: {} })),
-        fetchSingleSourceFromServer('equipes'),
-        fetchSingleSourceFromServer('incidentes'),
-        fetchSingleSourceFromServer('gmg'),
         getCachedDataset(LOCAL_ACTIVE_SCOPE, 'equipes'),
         getCachedDataset(LOCAL_ACTIVE_SCOPE, 'incidentes'),
         getCachedDataset(LOCAL_ACTIVE_SCOPE, 'gmg'),
       ]);
-      const manifestSources = manifestRes?.sources as
-        | Partial<Record<DatasetKey, SourceManifestItem>>
-        | undefined;
+      const manifestSources = manifestRes?.sources;
       if (manifestSources) {
         setManifest(manifestSources);
       }
@@ -389,59 +358,57 @@ export default function App() {
         >
       >;
 
-      const pickRestoredOrServer = <K extends DatasetKey>(
+      const pickRestoredOrEmpty = <K extends DatasetKey>(
         key: K,
-        serverState: LocalDatasetState<K>,
         cached: Awaited<ReturnType<typeof getCachedDataset<K>>>
       ): LocalDatasetState<K> => {
-        const bundledMtime = manifestSources?.[key]?.mtimeMs || serverState.savedAtMs || 0;
         const latestSnap = serverLatestMap[key];
         const validServerLatest =
           latestSnap &&
           Array.isArray(latestSnap.rows) &&
           latestSnap.rows.length > 0 &&
-          latestSnap.hash !== LEGACY_CLEARED_EQUIPES_HASH &&
-          latestSnap.savedAtMs >= bundledMtime
+          latestSnap.hash &&
+          latestSnap.hash !== ZEROED_DATASET_HASH &&
+          (latestSnap.sourceType !== 'local_file' || latestSnap.hash.includes(':edited:'))
             ? ({
-                headers: latestSnap.headers?.length ? latestSnap.headers : serverState.headers,
+                headers: latestSnap.headers || [],
                 rows: latestSnap.rows as DatasetRowMap[K][],
                 hash: latestSnap.hash,
-                fileName: latestSnap.fileName || serverState.fileName,
-                sourceType: latestSnap.sourceType || 'upload',
+                fileName: latestSnap.fileName || `${key}.csv`,
+                sourceType: latestSnap.sourceType === 'external_url' ? 'external_url' : 'upload',
                 externalUrl: latestSnap.externalUrl || '',
-                savedAtMs: latestSnap.savedAtMs,
-                pendingCloudUpload: latestSnap.sourceType !== 'local_file',
+                savedAtMs: latestSnap.savedAtMs || 0,
+                pendingCloudUpload: true,
               } satisfies LocalDatasetState<K>)
             : null;
 
         let validCached: LocalDatasetState<K> | null = null;
-        if (cached && Array.isArray(cached.rows) && cached.rows.length > 0) {
-          if (
-            (key === 'equipes' &&
-              getBaseSourceHash(cached.sourceHash) === LEGACY_CLEARED_EQUIPES_HASH) ||
-            (key === 'gmg' && LEGACY_BUNDLED_GMG_HASHES.has(getBaseSourceHash(cached.sourceHash)))
-          ) {
-            void clearCachedDataset(LOCAL_ACTIVE_SCOPE, key);
-          } else {
-            const isUserImportOrUrl =
-              cached.sourceType === 'upload' || cached.sourceType === 'external_url';
-            const isPendingUpload = Boolean(cached.pendingCloudUpload);
-            const isEditedSameServerFile =
-              cached.sourceHash.includes(':edited:') &&
-              getBaseSourceHash(cached.sourceHash) === serverState.hash;
+        if (
+          cached &&
+          Array.isArray(cached.rows) &&
+          cached.rows.length > 0 &&
+          cached.sourceHash &&
+          cached.sourceHash !== ZEROED_DATASET_HASH
+        ) {
+          const isUserImportOrUrl =
+            cached.sourceType === 'upload' ||
+            cached.sourceType === 'external_url' ||
+            cached.sourceHash.includes(':edited:') ||
+            Boolean(cached.pendingCloudUpload);
 
-            if (isUserImportOrUrl || isPendingUpload || isEditedSameServerFile) {
-              validCached = {
-                headers: cached.headers?.length ? cached.headers : serverState.headers,
-                rows: cached.rows,
-                hash: cached.sourceHash,
-                fileName: cached.fileName || serverState.fileName,
-                sourceType: cached.sourceType || 'upload',
-                externalUrl: cached.externalUrl,
-                savedAtMs: cached.cachedAt || 0,
-                pendingCloudUpload: Boolean(cached.pendingCloudUpload),
-              };
-            }
+          if (isUserImportOrUrl) {
+            validCached = {
+              headers: cached.headers || [],
+              rows: cached.rows,
+              hash: cached.sourceHash,
+              fileName: cached.fileName || `${key}.csv`,
+              sourceType: cached.sourceType === 'external_url' ? 'external_url' : 'upload',
+              externalUrl: cached.externalUrl,
+              savedAtMs: cached.cachedAt || 0,
+              pendingCloudUpload: Boolean(cached.pendingCloudUpload),
+            };
+          } else {
+            void clearCachedDataset(LOCAL_ACTIVE_SCOPE, key);
           }
         }
 
@@ -500,31 +467,31 @@ export default function App() {
           return validCached;
         }
 
-        return serverState;
+        return { ...EMPTY_DATASETS[key] } as LocalDatasetState<K>;
       };
 
       setDatasets({
-        equipes: pickRestoredOrServer('equipes', eq, cEq),
-        incidentes: pickRestoredOrServer('incidentes', inc, cInc),
-        gmg: pickRestoredOrServer('gmg', gmg, cGmg),
+        equipes: pickRestoredOrEmpty('equipes', cEq),
+        incidentes: pickRestoredOrEmpty('incidentes', cInc),
+        gmg: pickRestoredOrEmpty('gmg', cGmg),
       });
     } catch (err) {
       showToast(
         'err',
-        err instanceof Error ? err.message : 'Erro ao carregar arquivos de origem.'
+        err instanceof Error ? err.message : 'Erro ao inicializar bases operacionais.'
       );
     } finally {
       setLoadingLocal(false);
     }
-  }, [fetchSingleSourceFromServer, showToast]);
+  }, [showToast]);
 
-  // Boot connection test & initial file load
+  // Boot connection test & initial state load
   useEffect(() => {
     testConnection();
     loadAllLocalSources();
   }, [loadAllLocalSources]);
 
-  // Real-time Server-Sent Events watcher for disk changes and cross-device uploads
+  // Real-time Server-Sent Events watcher for cross-device uploads
   useEffect(() => {
     const es = new EventSource('/api/sources/stream');
     es.addEventListener('manifest', async (event) => {
@@ -566,6 +533,7 @@ export default function App() {
               !snap ||
               !Array.isArray(snap.rows) ||
               snap.rows.length === 0 ||
+              snap.hash === ZEROED_DATASET_HASH ||
               snap.hash === current.hash ||
               (snap.savedAtMs || 0) <= (current.savedAtMs || 0)
             ) {
@@ -597,80 +565,6 @@ export default function App() {
             });
             showToast('ok', `Base ${key.toUpperCase()} atualizada com o envio mais recente.`);
           }
-          return;
-        }
-
-        if (data.type === 'sources_changed' && Array.isArray(data.changedKeys)) {
-          const savedToCloudKeys: DatasetKey[] = [];
-          const localOnlyKeys: DatasetKey[] = [];
-
-          for (const key of data.changedKeys) {
-            if (datasetsRef.current[key].sourceType === 'upload') {
-              continue;
-            }
-            const updated = await fetchSingleSourceFromServer(key);
-            const nowMs = Date.now();
-            setDatasets((prev) => ({
-              ...prev,
-              [key]: { ...updated, savedAtMs: nowMs, pendingCloudUpload: false },
-            }));
-            await setCachedDataset(LOCAL_ACTIVE_SCOPE, key, {
-              sourceHash: updated.hash,
-              sourceType: 'local_file',
-              pendingCloudUpload: false,
-              rowCount: updated.rows.length,
-              fileName: updated.fileName,
-              headers: updated.headers,
-              rows: updated.rows,
-              cachedAt: nowMs,
-            });
-
-            const activeUser = userRef.current;
-            const wsId = workspaceIdRef.current;
-            const ownerId = workspaceOwnerIdRef.current || activeUser?.uid || '';
-            if (activeUser && activeUser.emailVerified && wsId && autoSyncRef.current) {
-              try {
-                await saveDatasetToCloud({
-                  workspaceId: wsId,
-                  ownerId,
-                  datasetKey: key,
-                  rows: updated.rows,
-                  headers: updated.headers,
-                  sourceName: updated.fileName,
-                  sourceType: 'local_file',
-                  sourceHash: updated.hash,
-                  action: 'auto_sync',
-                  summary: `Atualização automática detectada no arquivo ${updated.fileName}`,
-                  knownMeta: cloudMetasLoadedRef.current
-                    ? (cloudMetasRef.current[key] ?? null)
-                    : undefined,
-                });
-                savedToCloudKeys.push(key);
-              } catch (saveErr) {
-                console.error(`SSE cloud save error (${key}):`, saveErr);
-                showToast(
-                  'err',
-                  `Arquivo ${key.toUpperCase()} alterado, mas houve falha ao salvar na nuvem: ${
-                    saveErr instanceof Error ? saveErr.message : 'erro inesperado'
-                  }`
-                );
-              }
-            } else {
-              localOnlyKeys.push(key);
-            }
-          }
-
-          if (savedToCloudKeys.length > 0) {
-            showToast(
-              'ok',
-              `Arquivo alterado (${savedToCloudKeys.join(', ')}) atualizado e salvo na nuvem.`
-            );
-          } else if (localOnlyKeys.length > 0) {
-            showToast(
-              'ok',
-              `Arquivo de origem alterado (${localOnlyKeys.join(', ')}). Painel atualizado localmente.`
-            );
-          }
         }
       } catch (err) {
         console.error('SSE manifest handler error:', err);
@@ -680,7 +574,7 @@ export default function App() {
     return () => {
       es.close();
     };
-  }, [fetchSingleSourceFromServer, showToast]);
+  }, [showToast]);
 
   // Firebase Auth listener
   useEffect(() => {
@@ -775,7 +669,10 @@ export default function App() {
         }
 
         const localData = datasetsRef.current[key];
-        if (!localData.hash) continue;
+        const localHasData =
+          localData.rows.length > 0 &&
+          Boolean(localData.hash) &&
+          localData.hash !== ZEROED_DATASET_HASH;
 
         const cloudMeta = cloudMetas[key];
         const cloudSig = cloudMeta
@@ -790,179 +687,83 @@ export default function App() {
         try {
           const localSavedAt = localData.savedAtMs || 0;
           const cloudUpdatedAt = cloudMeta?.updatedAtMs || 0;
-          const bundledMtime = manifestRef.current[key]?.mtimeMs || 0;
+          const isAlreadyZeroedInCloud = Boolean(
+            cloudMeta &&
+              cloudMeta.sourceHash === ZEROED_DATASET_HASH &&
+              cloudMeta.rowCount === 0
+          );
+          const isPreResetCloud = Boolean(
+            cloudMeta &&
+              !isAlreadyZeroedInCloud &&
+              (cloudMeta.sourceType === 'local_file' ||
+                (cloudUpdatedAt > 0 && cloudUpdatedAt < CLOUD_RESET_CUTOFF_MS))
+          );
 
-          if (!cloudMeta) {
-            // Check legacy per-user workspace once when shared workspace does not have this key yet
-            let sourceRows = localData.rows;
-            let sourceHeaders = localData.headers;
-            let sourceName = localData.fileName;
-            let sourceType: SourceType = localData.sourceType || 'local_file';
-            let sourceHash = localData.hash;
-            let externalUrl = localData.externalUrl || '';
-
-            if (
-              isOperatorAdminEmail(user.email) &&
-              workspaceId === SHARED_WORKSPACE_ID &&
-              sourceType === 'local_file'
-            ) {
-              const legacyWsId = getLegacyPersonalWorkspaceId(user.uid);
-              if (legacyWsId !== workspaceId) {
-                try {
-                  const legacyMeta = await readDatasetMetaFromCloud(legacyWsId, key);
-                  if (
-                    legacyMeta &&
-                    (legacyMeta.sourceType === 'upload' ||
-                      legacyMeta.sourceType === 'external_url' ||
-                      legacyMeta.sourceHash.includes(':edited:'))
-                  ) {
-                    const legacyRows = await loadDatasetRowsFromCloud(
-                      legacyWsId,
-                      user.uid,
-                      key,
-                      legacyMeta.chunkCount
-                    );
-                    if (legacyMeta.rowCount === 0 || legacyRows.length > 0) {
-                      sourceRows = legacyRows as typeof localData.rows;
-                      sourceHeaders = legacyMeta.headers?.length
-                        ? legacyMeta.headers
-                        : sourceHeaders;
-                      sourceName = legacyMeta.sourceName || sourceName;
-                      sourceType = legacyMeta.sourceType;
-                      sourceHash = legacyMeta.sourceHash;
-                      externalUrl = legacyMeta.externalUrl || '';
-                    }
-                  }
-                } catch {
-                  // Ignore if legacy workspace does not exist
-                }
-              }
-            }
-
-            setSyncingKey(key);
-            await saveDatasetToCloud({
-              workspaceId,
-              ownerId: effectiveOwnerId,
-              datasetKey: key,
-              rows: sourceRows,
-              headers: sourceHeaders,
-              sourceName,
-              sourceType,
-              sourceHash,
-              externalUrl,
-              action: sourceType === 'upload' ? 'manual_upload' : 'auto_sync',
-              summary: `Carga em nuvem compartilhada: ${sourceName}`,
-              knownMeta: null,
-            });
-            const nowMs = Date.now();
-            setDatasets((prev) => ({
-              ...prev,
-              [key]: {
-                headers: sourceHeaders,
-                rows: sourceRows,
-                hash: sourceHash,
-                fileName: sourceName,
-                sourceType,
-                externalUrl,
-                savedAtMs: nowMs,
-                pendingCloudUpload: false,
-              },
-            }));
-            const syncedEntry = {
-              sourceHash,
-              sourceType,
-              externalUrl,
+          if (
+            cloudMeta &&
+            !isAlreadyZeroedInCloud &&
+            !isPreResetCloud &&
+            localHasData &&
+            cloudMeta.sourceHash === localData.hash &&
+            cloudMeta.rowCount === localData.rows.length
+          ) {
+            setDatasets((prev) =>
+              prev[key].pendingCloudUpload
+                ? { ...prev, [key]: { ...prev[key], pendingCloudUpload: false } }
+                : prev
+            );
+            void setCachedDataset(workspaceId, key, {
+              sourceHash: cloudMeta.sourceHash,
+              sourceType: cloudMeta.sourceType,
+              externalUrl: cloudMeta.externalUrl,
               pendingCloudUpload: false,
-              rowCount: sourceRows.length,
-              fileName: sourceName,
-              headers: sourceHeaders,
-              rows: sourceRows,
-              cachedAt: nowMs,
-            };
-            await Promise.all([
-              setCachedDataset(workspaceId, key, syncedEntry),
-              setCachedDataset(LOCAL_ACTIVE_SCOPE, key, syncedEntry),
-            ]);
-            if (sourceType !== 'local_file') {
-              void persistLatestToServer(key, {
-                fileName: sourceName,
-                hash: sourceHash,
-                sourceType,
-                externalUrl,
-                headers: sourceHeaders,
-                rows: sourceRows,
-                savedAtMs: nowMs,
-              });
-            }
-            hydratedCloudSigRef.current[key] = cloudSig;
-          } else if (
-            ((key === ('equipes' as DatasetKey) &&
-              getBaseSourceHash(cloudMeta.sourceHash) === LEGACY_CLEARED_EQUIPES_HASH) ||
-              (key === ('gmg' as DatasetKey) &&
-                LEGACY_BUNDLED_GMG_HASHES.has(getBaseSourceHash(cloudMeta.sourceHash)))) &&
-            localData.sourceType !== 'upload' &&
-            localData.sourceType !== 'external_url'
-          ) {
-            setSyncingKey(key);
-            await saveDatasetToCloud({
-              workspaceId,
-              ownerId: effectiveOwnerId,
-              datasetKey: key,
-              rows: localData.rows,
+              rowCount: localData.rows.length,
+              fileName: localData.fileName,
               headers: localData.headers,
-              sourceName: localData.fileName,
-              sourceType: 'local_file',
-              sourceHash: localData.hash,
-              action: 'auto_sync',
-              summary: `Base original limpa: ${localData.fileName}`,
-              knownMeta: cloudMeta,
+              rows: localData.rows,
+              cachedAt: cloudUpdatedAt || Date.now(),
             });
-            const nowMs = Date.now();
-            await Promise.all([
-              setCachedDataset(workspaceId, key, {
-                sourceHash: localData.hash,
-                sourceType: 'local_file',
-                pendingCloudUpload: false,
-                rowCount: localData.rows.length,
-                fileName: localData.fileName,
-                headers: localData.headers,
-                rows: localData.rows,
-                cachedAt: nowMs,
-              }),
-              setCachedDataset(LOCAL_ACTIVE_SCOPE, key, {
-                sourceHash: localData.hash,
-                sourceType: 'local_file',
-                pendingCloudUpload: false,
-                rowCount: localData.rows.length,
-                fileName: localData.fileName,
-                headers: localData.headers,
-                rows: localData.rows,
-                cachedAt: nowMs,
-              }),
-            ]);
+            void persistLatestToServer(key, {
+              fileName: cloudMeta.sourceName || localData.fileName,
+              hash: cloudMeta.sourceHash,
+              sourceType: cloudMeta.sourceType,
+              externalUrl: cloudMeta.externalUrl,
+              headers: localData.headers,
+              rows: localData.rows,
+              savedAtMs: cloudUpdatedAt || Date.now(),
+            });
             hydratedCloudSigRef.current[key] = cloudSig;
           } else if (
-            (localData.pendingCloudUpload &&
-              (localSavedAt >= cloudUpdatedAt || cloudUpdatedAt === 0)) ||
-            (localData.sourceType !== 'local_file' &&
-              cloudMeta.sourceHash !== localData.hash &&
-              localSavedAt > cloudUpdatedAt + 2000)
+            localHasData &&
+            ((localData.pendingCloudUpload &&
+              (!cloudMeta ||
+                isAlreadyZeroedInCloud ||
+                isPreResetCloud ||
+                localSavedAt >= cloudUpdatedAt ||
+                cloudUpdatedAt === 0)) ||
+              !cloudMeta ||
+              isPreResetCloud ||
+              isAlreadyZeroedInCloud ||
+              (localData.sourceType !== 'local_file' &&
+                cloudMeta.sourceHash !== localData.hash &&
+                localSavedAt > cloudUpdatedAt + 2000))
           ) {
             setSyncingKey(key);
-            const uploadSourceType: SourceType = localData.sourceType || 'upload';
+            const uploadSourceType: SourceType =
+              localData.sourceType === 'external_url' ? 'external_url' : 'upload';
             await saveDatasetToCloud({
               workspaceId,
               ownerId: effectiveOwnerId,
               datasetKey: key,
               rows: localData.rows,
               headers: localData.headers,
-              sourceName: localData.fileName,
+              sourceName: localData.fileName || `${key}.csv`,
               sourceType: uploadSourceType,
               sourceHash: localData.hash,
               externalUrl: localData.externalUrl || '',
               action: uploadSourceType === 'external_url' ? 'url_sync' : 'manual_upload',
-              summary: `Planilha salva na nuvem: ${localData.fileName}`,
-              knownMeta: cloudMeta,
+              summary: `Planilha salva na nuvem: ${localData.fileName || `${key}.csv`}`,
+              knownMeta: cloudMeta ?? null,
             });
             const nowMs = Date.now();
             const syncedEntry = {
@@ -985,78 +786,134 @@ export default function App() {
               [key]: { ...prev[key], savedAtMs: nowMs, pendingCloudUpload: false },
             }));
             hydratedCloudSigRef.current[key] = cloudSig;
-          } else if (
-            cloudMeta.sourceType === 'local_file' &&
-            localData.sourceType !== 'upload' &&
-            localData.sourceType !== 'external_url' &&
-            getBaseSourceHash(cloudMeta.sourceHash) !== localData.hash &&
-            bundledMtime > cloudUpdatedAt
-          ) {
-            setSyncingKey(key);
-            await saveDatasetToCloud({
-              workspaceId,
-              ownerId: effectiveOwnerId,
-              datasetKey: key,
-              rows: localData.rows,
-              headers: localData.headers,
-              sourceName: localData.fileName,
-              sourceType: 'local_file',
-              sourceHash: localData.hash,
-              action: 'auto_sync',
-              summary: `Arquivo alterado sincronizado na nuvem: ${localData.fileName}`,
-              knownMeta: cloudMeta,
-            });
-            await setCachedDataset(workspaceId, key, {
-              sourceHash: localData.hash,
-              sourceType: 'local_file',
-              pendingCloudUpload: false,
-              rowCount: localData.rows.length,
-              fileName: localData.fileName,
-              headers: localData.headers,
-              rows: localData.rows,
-              cachedAt: Date.now(),
-            });
-            hydratedCloudSigRef.current[key] = cloudSig;
-          } else if (
-            cloudMeta.sourceHash === localData.hash &&
-            cloudMeta.rowCount === localData.rows.length
-          ) {
-            setDatasets((prev) =>
-              prev[key].pendingCloudUpload
-                ? { ...prev, [key]: { ...prev[key], pendingCloudUpload: false } }
-                : prev
-            );
-            void setCachedDataset(workspaceId, key, {
-              sourceHash: cloudMeta.sourceHash,
-              sourceType: cloudMeta.sourceType,
-              externalUrl: cloudMeta.externalUrl,
-              pendingCloudUpload: false,
-              rowCount: localData.rows.length,
-              fileName: localData.fileName,
-              headers: localData.headers,
-              rows: localData.rows,
-              cachedAt: cloudUpdatedAt || Date.now(),
-            });
-            if (cloudMeta.sourceType !== 'local_file') {
-              void persistLatestToServer(key, {
-                fileName: cloudMeta.sourceName || localData.fileName,
-                hash: cloudMeta.sourceHash,
-                sourceType: cloudMeta.sourceType,
-                externalUrl: cloudMeta.externalUrl,
-                headers: localData.headers,
-                rows: localData.rows,
-                savedAtMs: cloudUpdatedAt || Date.now(),
+          } else if (!localHasData) {
+            if (!cloudMeta || isAlreadyZeroedInCloud) {
+              hydratedCloudSigRef.current[key] = cloudSig;
+            } else if (isPreResetCloud) {
+              setSyncingKey(key);
+              await saveDatasetToCloud({
+                workspaceId,
+                ownerId: effectiveOwnerId,
+                datasetKey: key,
+                rows: [],
+                headers: [],
+                sourceName: 'Base zerada',
+                sourceType: 'local_file',
+                sourceHash: ZEROED_DATASET_HASH,
+                externalUrl: '',
+                action: 'auto_sync',
+                summary: `Base ${key.toUpperCase()} zerada — aguardando primeira importação`,
+                knownMeta: cloudMeta,
               });
+              await Promise.all([
+                clearCachedDataset(workspaceId, key),
+                clearCachedDataset(LOCAL_ACTIVE_SCOPE, key),
+              ]);
+              hydratedCloudSigRef.current[key] = cloudSig;
+            } else if (cloudMeta.rowCount > 0) {
+              const cached = await getCachedDataset(workspaceId, key);
+              if (
+                cached &&
+                cached.sourceHash === cloudMeta.sourceHash &&
+                cached.rowCount === cloudMeta.rowCount &&
+                cached.rows.length > 0
+              ) {
+                const resolvedHeaders = cloudMeta.headers || cached.headers || localData.headers;
+                const resolvedName = cloudMeta.sourceName || cached.fileName;
+                const savedAtMs = cloudUpdatedAt || Date.now();
+                setDatasets((prev) => ({
+                  ...prev,
+                  [key]: {
+                    headers: resolvedHeaders || prev[key].headers,
+                    rows: cached.rows,
+                    hash: cloudMeta.sourceHash,
+                    fileName: resolvedName,
+                    sourceType: cloudMeta.sourceType,
+                    externalUrl: cloudMeta.externalUrl,
+                    savedAtMs,
+                    pendingCloudUpload: false,
+                  },
+                }));
+                void setCachedDataset(LOCAL_ACTIVE_SCOPE, key, {
+                  sourceHash: cloudMeta.sourceHash,
+                  sourceType: cloudMeta.sourceType,
+                  externalUrl: cloudMeta.externalUrl,
+                  pendingCloudUpload: false,
+                  rowCount: cached.rows.length,
+                  fileName: resolvedName,
+                  headers: resolvedHeaders,
+                  rows: cached.rows,
+                  cachedAt: savedAtMs,
+                });
+                void persistLatestToServer(key, {
+                  fileName: resolvedName,
+                  hash: cloudMeta.sourceHash,
+                  sourceType: cloudMeta.sourceType,
+                  externalUrl: cloudMeta.externalUrl,
+                  headers: resolvedHeaders,
+                  rows: cached.rows,
+                  savedAtMs,
+                });
+              } else {
+                const cloudRows = await loadDatasetRowsFromCloud(
+                  workspaceId,
+                  effectiveOwnerId,
+                  key,
+                  cloudMeta.chunkCount
+                );
+                if (cloudRows.length > 0) {
+                  const resolvedHeaders = cloudMeta.headers || localData.headers;
+                  const savedAtMs = cloudUpdatedAt || Date.now();
+                  setDatasets((prev) => ({
+                    ...prev,
+                    [key]: {
+                      headers: resolvedHeaders || prev[key].headers,
+                      rows: cloudRows,
+                      hash: cloudMeta.sourceHash,
+                      fileName: cloudMeta.sourceName,
+                      sourceType: cloudMeta.sourceType,
+                      externalUrl: cloudMeta.externalUrl,
+                      savedAtMs,
+                      pendingCloudUpload: false,
+                    },
+                  }));
+                  const cachePayload = {
+                    sourceHash: cloudMeta.sourceHash,
+                    sourceType: cloudMeta.sourceType,
+                    externalUrl: cloudMeta.externalUrl,
+                    pendingCloudUpload: false,
+                    rowCount: cloudRows.length,
+                    fileName: cloudMeta.sourceName,
+                    headers: resolvedHeaders,
+                    rows: cloudRows,
+                    cachedAt: savedAtMs,
+                  };
+                  await Promise.all([
+                    setCachedDataset(workspaceId, key, cachePayload),
+                    setCachedDataset(LOCAL_ACTIVE_SCOPE, key, cachePayload),
+                  ]);
+                  void persistLatestToServer(key, {
+                    fileName: cloudMeta.sourceName,
+                    hash: cloudMeta.sourceHash,
+                    sourceType: cloudMeta.sourceType,
+                    externalUrl: cloudMeta.externalUrl,
+                    headers: resolvedHeaders,
+                    rows: cloudRows,
+                    savedAtMs,
+                  });
+                }
+              }
+              hydratedCloudSigRef.current[key] = cloudSig;
+            } else {
+              hydratedCloudSigRef.current[key] = cloudSig;
             }
-            hydratedCloudSigRef.current[key] = cloudSig;
-          } else {
-            // Cloud Firestore has a newer/different dataset: pull and propagate to local & server latest snapshot
+          } else if (cloudMeta && !isAlreadyZeroedInCloud && !isPreResetCloud && cloudMeta.rowCount > 0) {
             const cached = await getCachedDataset(workspaceId, key);
             if (
               cached &&
               cached.sourceHash === cloudMeta.sourceHash &&
               cached.rowCount === cloudMeta.rowCount &&
-              (cloudMeta.rowCount === 0 || cached.rows.length > 0)
+              cached.rows.length > 0
             ) {
               const resolvedHeaders = cloudMeta.headers || cached.headers || localData.headers;
               const resolvedName = cloudMeta.sourceName || cached.fileName;
@@ -1085,17 +942,15 @@ export default function App() {
                 rows: cached.rows,
                 cachedAt: savedAtMs,
               });
-              if (cloudMeta.sourceType !== 'local_file' || cloudMeta.sourceHash.includes(':edited:')) {
-                void persistLatestToServer(key, {
-                  fileName: resolvedName,
-                  hash: cloudMeta.sourceHash,
-                  sourceType: cloudMeta.sourceType,
-                  externalUrl: cloudMeta.externalUrl,
-                  headers: resolvedHeaders,
-                  rows: cached.rows,
-                  savedAtMs,
-                });
-              }
+              void persistLatestToServer(key, {
+                fileName: resolvedName,
+                hash: cloudMeta.sourceHash,
+                sourceType: cloudMeta.sourceType,
+                externalUrl: cloudMeta.externalUrl,
+                headers: resolvedHeaders,
+                rows: cached.rows,
+                savedAtMs,
+              });
             } else {
               const cloudRows = await loadDatasetRowsFromCloud(
                 workspaceId,
@@ -1103,7 +958,7 @@ export default function App() {
                 key,
                 cloudMeta.chunkCount
               );
-              if (cloudMeta.rowCount === 0 || cloudRows.length > 0) {
+              if (cloudRows.length > 0) {
                 const resolvedHeaders = cloudMeta.headers || localData.headers;
                 const savedAtMs = cloudUpdatedAt || Date.now();
                 setDatasets((prev) => ({
@@ -1134,19 +989,19 @@ export default function App() {
                   setCachedDataset(workspaceId, key, cachePayload),
                   setCachedDataset(LOCAL_ACTIVE_SCOPE, key, cachePayload),
                 ]);
-                if (cloudMeta.sourceType !== 'local_file' || cloudMeta.sourceHash.includes(':edited:')) {
-                  void persistLatestToServer(key, {
-                    fileName: cloudMeta.sourceName,
-                    hash: cloudMeta.sourceHash,
-                    sourceType: cloudMeta.sourceType,
-                    externalUrl: cloudMeta.externalUrl,
-                    headers: resolvedHeaders,
-                    rows: cloudRows,
-                    savedAtMs,
-                  });
-                }
+                void persistLatestToServer(key, {
+                  fileName: cloudMeta.sourceName,
+                  hash: cloudMeta.sourceHash,
+                  sourceType: cloudMeta.sourceType,
+                  externalUrl: cloudMeta.externalUrl,
+                  headers: resolvedHeaders,
+                  rows: cloudRows,
+                  savedAtMs,
+                });
               }
             }
+            hydratedCloudSigRef.current[key] = cloudSig;
+          } else {
             hydratedCloudSigRef.current[key] = cloudSig;
           }
         } catch (err) {
@@ -1357,7 +1212,7 @@ export default function App() {
       const activeUser = userRef.current;
       const isAuthenticatedCloud = Boolean(activeUser && activeUser.emailVerified);
 
-      if (!forceServerReload && currentDataset.pendingCloudUpload) {
+      if (currentDataset.pendingCloudUpload && currentDataset.rows.length > 0) {
         if (isAuthenticatedCloud && activeUser) {
           setSyncingKey(key);
           try {
@@ -1369,19 +1224,20 @@ export default function App() {
               : await ensureUserWorkspace(activeUser);
             if (!workspaceIdRef.current) setWorkspaceId(ws.id);
             workspaceOwnerIdRef.current = ws.ownerId;
-            const uploadSourceType: SourceType = currentDataset.sourceType || 'upload';
+            const uploadSourceType: SourceType =
+              currentDataset.sourceType === 'external_url' ? 'external_url' : 'upload';
             await saveDatasetToCloud({
               workspaceId: ws.id,
               ownerId: ws.ownerId || activeUser.uid,
               datasetKey: key,
               rows: currentDataset.rows,
               headers: currentDataset.headers,
-              sourceName: currentDataset.fileName,
+              sourceName: currentDataset.fileName || `${key}.csv`,
               sourceType: uploadSourceType,
               sourceHash: currentDataset.hash,
               externalUrl: currentDataset.externalUrl || '',
               action: uploadSourceType === 'external_url' ? 'url_sync' : 'manual_upload',
-              summary: `Sincronização de planilha pendente: ${currentDataset.fileName}`,
+              summary: `Sincronização de planilha pendente: ${currentDataset.fileName || `${key}.csv`}`,
               knownMeta: cloudMetasLoadedRef.current
                 ? (cloudMetasRef.current[key] ?? null)
                 : undefined,
@@ -1430,113 +1286,25 @@ export default function App() {
         return;
       }
 
-      if (!forceServerReload && currentDataset.sourceType === 'upload') {
-        showToast(
-          'ok',
-          `Planilha importada (${currentDataset.fileName}) já está ativa e salva.`
-        );
-        return;
-      }
-
       if (cloudMeta?.sourceType === 'external_url' && cloudMeta.externalUrl && !forceServerReload) {
         await handleSyncExternalUrl(key, cloudMeta.externalUrl, false);
         return;
       }
 
-      setSyncingKey(key);
-      try {
-        const updated = await fetchSingleSourceFromServer(key);
-        const nowMs = Date.now();
-        const localMatches = updated.hash === datasetsRef.current[key].hash;
-        const cloudMatches =
-          !isAuthenticatedCloud ||
-          (Boolean(cloudMeta) &&
-            cloudMeta?.sourceType === 'local_file' &&
-            getBaseSourceHash(cloudMeta?.sourceHash) === updated.hash);
-
-        if (localMatches && cloudMatches) {
-          showToast(
-            'ok',
-            isAuthenticatedCloud
-              ? `Base ${key.toUpperCase()} já está salva na nuvem com a versão mais recente.`
-              : `Base ${key.toUpperCase()} já está na versão mais recente do arquivo de origem.`
-          );
-          return;
-        }
-
-        setDatasets((prev) => ({
-          ...prev,
-          [key]: { ...updated, savedAtMs: nowMs, pendingCloudUpload: false },
-        }));
-        await Promise.all([
-          setCachedDataset(LOCAL_ACTIVE_SCOPE, key, {
-            sourceHash: updated.hash,
-            sourceType: 'local_file',
-            pendingCloudUpload: false,
-            rowCount: updated.rows.length,
-            fileName: updated.fileName,
-            headers: updated.headers,
-            rows: updated.rows,
-            cachedAt: nowMs,
-          }),
-          persistLatestToServer(key, {
-            fileName: updated.fileName,
-            hash: updated.hash,
-            sourceType: 'local_file',
-            headers: updated.headers,
-            rows: updated.rows,
-            savedAtMs: nowMs,
-          }),
-        ]);
-
-        if (isAuthenticatedCloud && activeUser) {
-          const ws = workspaceIdRef.current
-            ? {
-                id: workspaceIdRef.current,
-                ownerId: workspaceOwnerIdRef.current || activeUser.uid,
-              }
-            : await ensureUserWorkspace(activeUser);
-          if (!workspaceIdRef.current) setWorkspaceId(ws.id);
-          workspaceOwnerIdRef.current = ws.ownerId;
-          await saveDatasetToCloud({
-            workspaceId: ws.id,
-            ownerId: ws.ownerId || activeUser.uid,
-            datasetKey: key,
-            rows: updated.rows,
-            headers: updated.headers,
-            sourceName: updated.fileName,
-            sourceType: 'local_file',
-            sourceHash: updated.hash,
-            action: 'auto_sync',
-            summary: `Arquivo atualizado salvo na nuvem (${updated.fileName})`,
-            knownMeta: cloudMetasLoadedRef.current
-              ? (cloudMetasRef.current[key] ?? null)
-              : undefined,
-          });
-          await setCachedDataset(ws.id, key, {
-            sourceHash: updated.hash,
-            sourceType: 'local_file',
-            pendingCloudUpload: false,
-            rowCount: updated.rows.length,
-            fileName: updated.fileName,
-            headers: updated.headers,
-            rows: updated.rows,
-            cachedAt: nowMs,
-          });
-          showToast('ok', `Base ${key.toUpperCase()} atualizada e salva na nuvem.`);
-        } else {
-          showToast(
-            'ok',
-            `Base ${key.toUpperCase()} recarregada no servidor. Conecte o Google para salvar no Firestore.`
-          );
-        }
-      } catch (err) {
-        showToast('err', formatCloudErrorMessage(err, 'Erro ao recarregar e salvar base.'));
-      } finally {
-        setSyncingKey(null);
+      if (currentDataset.rows.length === 0) {
+        showToast(
+          'ok',
+          'Base zerada. Use "Importar Planilha" ou "Sincronizar Link" para carregar os dados.'
+        );
+        return;
       }
+
+      showToast(
+        'ok',
+        `Planilha importada (${currentDataset.fileName}) já está ativa e salva.`
+      );
     },
-    [fetchSingleSourceFromServer, handleSyncExternalUrl, showToast]
+    [handleSyncExternalUrl, showToast]
   );
 
   const handleToggleAutoSync = async (_next: boolean) => {
@@ -1684,8 +1452,9 @@ export default function App() {
     const nextRows = [...current.rows] as DatasetRowMap[K][];
     nextRows[index] = updatedRow;
     const optimisticHash = makeEditedSourceHash(current.hash || 'edited');
+    const baseType = current.sourceType || cloudMetas[key]?.sourceType;
     const resolvedSourceType: SourceType =
-      current.sourceType || cloudMetas[key]?.sourceType || 'local_file';
+      baseType === 'external_url' ? 'external_url' : 'upload';
     const nowMs = Date.now();
 
     setDatasets((prev) => ({
@@ -1694,6 +1463,7 @@ export default function App() {
         ...prev[key],
         rows: nextRows,
         hash: optimisticHash,
+        sourceType: resolvedSourceType,
         savedAtMs: nowMs,
         pendingCloudUpload: !(user && user.emailVerified),
       },
@@ -1795,16 +1565,23 @@ export default function App() {
     const current = datasets[key];
     const nextRows = [createdRow, ...current.rows] as DatasetRowMap[K][];
     const nextHash = makeEditedSourceHash(current.hash || 'edited');
+    const baseType = current.sourceType || cloudMetas[key]?.sourceType;
     const resolvedSourceType: SourceType =
-      current.sourceType || cloudMetas[key]?.sourceType || 'local_file';
+      baseType === 'external_url' ? 'external_url' : 'upload';
+    const resolvedHeaders =
+      current.headers.length > 0 ? current.headers : Object.keys(createdRow);
+    const resolvedFileName = current.fileName || `Registro manual (${key}).csv`;
     const nowMs = Date.now();
 
     setDatasets((prev) => ({
       ...prev,
       [key]: {
         ...prev[key],
+        headers: resolvedHeaders,
         rows: nextRows,
         hash: nextHash,
+        fileName: resolvedFileName,
+        sourceType: resolvedSourceType,
         savedAtMs: nowMs,
         pendingCloudUpload: !(user && user.emailVerified),
       },
@@ -1817,17 +1594,17 @@ export default function App() {
         externalUrl: current.externalUrl || cloudMetas[key]?.externalUrl || '',
         pendingCloudUpload: true,
         rowCount: nextRows.length,
-        fileName: current.fileName || `${key}.csv`,
-        headers: current.headers,
+        fileName: resolvedFileName,
+        headers: resolvedHeaders,
         rows: nextRows,
         cachedAt: nowMs,
       }),
       persistLatestToServer(key, {
-        fileName: current.fileName || `${key}.csv`,
+        fileName: resolvedFileName,
         hash: nextHash,
         sourceType: resolvedSourceType,
         externalUrl: current.externalUrl || cloudMetas[key]?.externalUrl || '',
-        headers: current.headers,
+        headers: resolvedHeaders,
         rows: nextRows,
         savedAtMs: nowMs,
       }),
@@ -1845,8 +1622,8 @@ export default function App() {
           ownerId: ws.ownerId || user.uid,
           datasetKey: key,
           rows: nextRows,
-          headers: current.headers,
-          sourceName: current.fileName || `${key}.csv`,
+          headers: resolvedHeaders,
+          sourceName: resolvedFileName,
           sourceType: resolvedSourceType,
           sourceHash: nextHash,
           externalUrl: current.externalUrl || cloudMetas[key]?.externalUrl || '',
@@ -1866,8 +1643,8 @@ export default function App() {
           externalUrl: current.externalUrl || cloudMetas[key]?.externalUrl || '',
           pendingCloudUpload: false,
           rowCount: nextRows.length,
-          fileName: current.fileName || `${key}.csv`,
-          headers: current.headers,
+          fileName: resolvedFileName,
+          headers: resolvedHeaders,
           rows: nextRows,
           cachedAt: nowMs,
         };
@@ -2133,7 +1910,9 @@ export default function App() {
               </h2>
               <p className="hidden truncate text-[11px] text-slate-500 sm:block dark:text-slate-400">
                 {activeDatasetKey
-                  ? `Fonte: ${datasets[activeDatasetKey].fileName || activeSourceManifest?.fileName || 'Carregando...'}`
+                  ? datasets[activeDatasetKey].rows.length > 0 && datasets[activeDatasetKey].fileName
+                    ? `Fonte: ${datasets[activeDatasetKey].fileName}`
+                    : 'Base zerada · Importe uma planilha para iniciar e salvar na nuvem'
                   : 'Diagnóstico técnico de campo · Incidentes e GMGs'}
               </p>
               <time
@@ -2170,34 +1949,36 @@ export default function App() {
               </button>
             )}
 
-            {activeDatasetKey && (
-              <button
-                type="button"
-                onClick={() => handleSyncFromServerSource(activeDatasetKey)}
-                disabled={syncingKey !== null}
-                title={
-                  datasets[activeDatasetKey].pendingCloudUpload
-                    ? 'Enviar dados importados/editados para a nuvem'
-                    : 'Sincronizar base atual'
-                }
-                className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium disabled:opacity-50 ${
-                  datasets[activeDatasetKey].pendingCloudUpload && user
-                    ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300 dark:hover:bg-amber-900/60'
-                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
-                }`}
-              >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 ${
-                    syncingKey === activeDatasetKey ? 'animate-spin text-blue-600' : ''
+            {activeDatasetKey &&
+              (datasets[activeDatasetKey].rows.length > 0 ||
+                Boolean(activeCloudMeta?.externalUrl)) && (
+                <button
+                  type="button"
+                  onClick={() => handleSyncFromServerSource(activeDatasetKey)}
+                  disabled={syncingKey !== null}
+                  title={
+                    datasets[activeDatasetKey].pendingCloudUpload
+                      ? 'Enviar dados importados/editados para a nuvem'
+                      : 'Sincronizar base atual'
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium disabled:opacity-50 ${
+                    datasets[activeDatasetKey].pendingCloudUpload && user
+                      ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300 dark:hover:bg-amber-900/60'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
                   }`}
-                />
-                <span className="hidden sm:inline">
-                  {datasets[activeDatasetKey].pendingCloudUpload && user
-                    ? 'Enviar para Nuvem'
-                    : 'Sincronizar'}
-                </span>
-              </button>
-            )}
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${
+                      syncingKey === activeDatasetKey ? 'animate-spin text-blue-600' : ''
+                    }`}
+                  />
+                  <span className="hidden sm:inline">
+                    {datasets[activeDatasetKey].pendingCloudUpload && user
+                      ? 'Enviar para Nuvem'
+                      : 'Sincronizar'}
+                  </span>
+                </button>
+              )}
 
             <button
               type="button"
@@ -2338,6 +2119,23 @@ export default function App() {
         autoSync={autoSync}
         isAuthenticated={Boolean(user && user.emailVerified)}
         syncingKey={syncingKey}
+        localStatus={{
+          equipes: {
+            rowCount: datasets.equipes.rows.length,
+            fileName: datasets.equipes.fileName,
+            pendingCloudUpload: datasets.equipes.pendingCloudUpload,
+          },
+          incidentes: {
+            rowCount: datasets.incidentes.rows.length,
+            fileName: datasets.incidentes.fileName,
+            pendingCloudUpload: datasets.incidentes.pendingCloudUpload,
+          },
+          gmg: {
+            rowCount: datasets.gmg.rows.length,
+            fileName: datasets.gmg.fileName,
+            pendingCloudUpload: datasets.gmg.pendingCloudUpload,
+          },
+        }}
         onToggleAutoSync={handleToggleAutoSync}
         onSyncFromServerSource={(key) => handleSyncFromServerSource(key, true)}
         onUploadFile={handleUploadFile}

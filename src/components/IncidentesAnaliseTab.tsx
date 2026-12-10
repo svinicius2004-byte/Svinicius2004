@@ -19,6 +19,7 @@ import { exportRowsToCsv, parseBrDateTime } from '../utils/parsers';
 import {
   buildCmEquipeIndex,
   classifyEquipeStatus,
+  createEmptyEquipeStatusCounts,
   DEFAULT_EQUIPE_STATUS_FILTERS,
   normalizeEquipeMatchKey,
   type EquipeStatusCategory,
@@ -534,12 +535,7 @@ export function IncidentesAnaliseTab({
 
   const equipeStatusCounts = useMemo(() => {
     const selectedUfSet = new Set(ufFilters.map((u) => u.trim().toUpperCase()));
-    const counts: Record<EquipeStatusCategory, number> = {
-      ATIVO: 0,
-      ATESTADO: 0,
-      A_CONTRATAR: 0,
-      NOVA_VAGA: 0,
-    };
+    const counts = createEmptyEquipeStatusCounts();
     for (const eq of equipes) {
       const uf = (eq.uf || '').trim().toUpperCase();
       if (selectedUfSet.size > 0 && uf && !selectedUfSet.has(uf)) continue;
@@ -605,7 +601,7 @@ export function IncidentesAnaliseTab({
         const ativo = tech?.ativoCount || 0;
         const atestado = tech?.atestadoCount || 0;
         const aContratar = tech?.aContratarCount || 0;
-        const novaVaga = tech?.novaVagaCount || 0;
+        const reposicao = tech?.reposicaoCount || 0;
         const selectedPersonnel = tech?.selectedPersonnelCount || 0;
         const selectedVacancies = tech?.selectedVacancyCount || 0;
         const selectedTotal = tech?.selectedTotalCount || 0;
@@ -631,7 +627,7 @@ export function IncidentesAnaliseTab({
           ativo,
           atestado,
           aContratar,
-          novaVaga,
+          reposicao,
           selectedPersonnel,
           selectedVacancies,
           selectedTotal,
@@ -1910,7 +1906,7 @@ export function IncidentesAnaliseTab({
                     Ativos: r.ativo,
                     Atestado: r.atestado,
                     A_Contratar: r.aContratar,
-                    Nova_Vaga: r.novaVaga,
+                    Reposicao: r.reposicao,
                     Efetivo_Filtrado_Azul: r.selectedPersonnel,
                     Vagas_Filtradas_Roxo: r.selectedVacancies,
                     Total_Equipe_Filtro: r.selectedTotal,
@@ -1954,7 +1950,7 @@ export function IncidentesAnaliseTab({
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span className="h-2.5 w-2.5 rounded-xs bg-violet-700" />
-                Vagas (A contratar / Nova vaga)
+                Vagas (A contratar / Reposição)
               </span>
             </div>
           </div>
@@ -2015,7 +2011,7 @@ export function IncidentesAnaliseTab({
                             {r.selectedVacancies > 0 && (
                               <span
                                 className="rounded bg-violet-700 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums text-white"
-                                title={`Vagas (${r.aContratar} a contratar + ${r.novaVaga} nova vaga)`}
+                                title={`Vagas (${r.aContratar} a contratar + ${r.reposicao} reposição)`}
                               >
                                 +{r.selectedVacancies}
                               </span>
@@ -2160,7 +2156,7 @@ export function IncidentesAnaliseTab({
         <p className="mt-2.5 text-[11px] text-slate-400 dark:text-slate-500">
           Cálculo: eventos registrados no CM dentro do recorte divididos pelo total de equipes
           selecionadas no filtro de status; caixas azuis indicam ativos/atestado e caixas roxas
-          indicam vagas (a contratar / nova vaga).
+          indicam vagas (a contratar / reposição).
         </p>
       </div>
 

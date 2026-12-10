@@ -46,6 +46,11 @@ export interface EquipeRecord {
   motivoNaoUtilizacaoGenesys: string;
   dataChecagem: string;
   cont: string;
+  // New/adjusted fields from Estrutura VIVO MT schema
+  departamento?: string;
+  cto?: string;
+  statusVeiculo?: string;
+  obsVeiculo?: string;
   // Optional legacy fields retained for backward compatibility with cached/older rows
   projeto?: string;
   cm?: string;

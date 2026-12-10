@@ -15,7 +15,7 @@ export interface CachedDatasetEntry<K extends DatasetKey> {
 }
 
 const DB_NAME = 'vco_ops_dataset_cache';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'datasets';
 
 function openCacheDb(): Promise<IDBDatabase | null> {
@@ -25,10 +25,12 @@ function openCacheDb(): Promise<IDBDatabase | null> {
   return new Promise((resolve) => {
     try {
       const request = window.indexedDB.open(DB_NAME, DB_VERSION);
-      request.onupgradeneeded = () => {
+      request.onupgradeneeded = (event) => {
         const db = request.result;
         if (!db.objectStoreNames.contains(STORE_NAME)) {
           db.createObjectStore(STORE_NAME);
+        } else if (event.oldVersion > 0 && event.oldVersion < DB_VERSION) {
+          request.transaction?.objectStore(STORE_NAME).clear();
         }
       };
       request.onsuccess = () => resolve(request.result);

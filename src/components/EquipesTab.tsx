@@ -11,19 +11,38 @@ import {
   Search,
   ShieldCheck,
   Truck,
-  UserMinus,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
+import { normalizeGeoName } from '../data/brazilGeo';
 import type { EquipeRecord } from '../types/operations';
+import {
+  classifyEquipeStatus,
+  createEmptyEquipeStatusCounts,
+  DEFAULT_EQUIPE_STATUS_FILTERS,
+  isEquipeStatusIncluded,
+  type EquipeStatusCategory,
+} from '../utils/equipeStatus';
 import { exportRowsToCsv } from '../utils/parsers';
 import { HorizontalRankedBars } from './AnalyticsCharts';
+import { BrazilGoogleMapCard } from './BrazilGoogleMapCard';
+import { EquipeStatusFilterBar } from './EquipeStatusFilterBar';
 import { MultiSelectFilter } from './MultiSelectFilter';
 
 const PAGE_SIZE = 50;
 
 function toggleItem<T>(list: T[], value: T): T[] {
   return list.includes(value) ? list.filter((item) => item !== value) : [...list, value];
+}
+
+function toggleCityItem(list: string[], cityLabel: string): string[] {
+  const norm = normalizeGeoName(cityLabel);
+  if (!norm) return list;
+  const exists = list.some((item) => normalizeGeoName(item) === norm);
+  return exists
+    ? list.filter((item) => normalizeGeoName(item) !== norm)
+    : [...list, cityLabel];
 }
 
 function hasMark(val: string | undefined): boolean {
@@ -39,6 +58,10 @@ function getFuncionario(row: EquipeRecord): string {
   return row.funcionario || row.tecnico || '';
 }
 
+function getDepartamento(row: EquipeRecord): string {
+  return row.departamento || '';
+}
+
 function getCargo(row: EquipeRecord): string {
   return row.cargo || row.atividade || '';
 }
@@ -49,6 +72,10 @@ function getFuncao(row: EquipeRecord): string {
 
 function getCm(row: EquipeRecord): string {
   return row.cm || row.macroarea || '';
+}
+
+function getCto(row: EquipeRecord): string {
+  return row.cto || '';
 }
 
 function getFilial(row: EquipeRecord): string {
@@ -67,8 +94,12 @@ function getTelefonePart(row: EquipeRecord): string {
   return row.telefonePart || row.tel2 || '';
 }
 
+function getStatusVeiculo(row: EquipeRecord): string {
+  return row.statusVeiculo || '';
+}
+
 function getObs(row: EquipeRecord): string {
-  return row.obsSup || row.observacoes || '';
+  return row.obsVeiculo || row.obsSup || row.observacoes || '';
 }
 
 function normalizeText(val: string | undefined): string {
@@ -77,27 +108,6 @@ function normalizeText(val: string | undefined): string {
     .replace(/[\u0300-\u036f]/g, '')
     .trim()
     .toUpperCase();
-}
-
-function isPosicaoAContratar(row: EquipeRecord): boolean {
-  const fields = `${normalizeText(getIdFunc(row))} ${normalizeText(getFuncionario(row))} ${normalizeText(row.situacao)}`;
-  return (
-    fields.includes('CONTRATAR') ||
-    fields.includes('VAGA') ||
-    fields.includes('REPOR') ||
-    fields.includes('EM ABERTO')
-  );
-}
-
-function isAfastadoOuInativo(row: EquipeRecord): boolean {
-  const fields = `${normalizeText(getFuncionario(row))} ${normalizeText(row.situacao)}`;
-  return (
-    fields.includes('AFASTAD') ||
-    fields.includes('ATESTAD') ||
-    fields.includes('INATIV') ||
-    fields.includes('LICENC') ||
-    fields.includes('FERIAS')
-  );
 }
 
 function hasAssignedVehicleValue(val: string | undefined): boolean {
@@ -109,6 +119,7 @@ function hasAssignedVehicleValue(val: string | undefined): boolean {
       v !== 'N/A' &&
       v !== 'PENDENTE' &&
       v !== 'SEM VEICULO' &&
+      v !== 'NAO POSSUI' &&
       v !== 'AGUARDANDO'
   );
 }
@@ -136,8 +147,10 @@ function isGenesysNok(row: EquipeRecord): boolean {
 function createEmptyEquipeDraft(): EquipeRecord {
   return {
     id: `eq_new_${Date.now()}`,
+    filial: '11',
     idFunc: '',
     funcionario: '',
+    departamento: 'TELEFONIA MÓVEL',
     cargo: '',
     funcao: '',
     situacao: 'ATIVO',
@@ -146,8 +159,8 @@ function createEmptyEquipeDraft(): EquipeRecord {
     cidadeAtuacao: '',
     macroarea: '',
     cm: '',
-    filial: '',
-    segmento: 'VCO',
+    cto: 'VCO',
+    segmento: '',
     colabCapitalInterior: '',
     email: '',
     notebookDesktop: '',
@@ -158,6 +171,8 @@ function createEmptyEquipeDraft(): EquipeRecord {
     veiculoTipoNecessario: '',
     veiculoPlaca: '',
     veiculoAno: '',
+    statusVeiculo: '',
+    obsVeiculo: '',
     obsSup: '',
     cartaoGmg: '',
     gmgPortatil: '',
@@ -172,10 +187,13 @@ function createEmptyEquipeDraft(): EquipeRecord {
 }
 
 function normalizeEquipeDraft(row: EquipeRecord): EquipeRecord {
+  const obs = getObs(row);
   return {
     ...row,
+    filial: getFilial(row),
     idFunc: getIdFunc(row),
     funcionario: getFuncionario(row),
+    departamento: getDepartamento(row),
     cargo: getCargo(row),
     funcao: getFuncao(row),
     situacao: row.situacao || '',
@@ -184,7 +202,7 @@ function normalizeEquipeDraft(row: EquipeRecord): EquipeRecord {
     cidadeAtuacao: row.cidadeAtuacao || '',
     macroarea: getCm(row),
     cm: getCm(row),
-    filial: getFilial(row),
+    cto: getCto(row),
     segmento: getSegmento(row),
     colabCapitalInterior: row.colabCapitalInterior || '',
     email: row.email || '',
@@ -196,7 +214,9 @@ function normalizeEquipeDraft(row: EquipeRecord): EquipeRecord {
     veiculoTipoNecessario: row.veiculoTipoNecessario || '',
     veiculoPlaca: row.veiculoPlaca || '',
     veiculoAno: row.veiculoAno || '',
-    obsSup: getObs(row),
+    statusVeiculo: getStatusVeiculo(row),
+    obsVeiculo: obs,
+    obsSup: obs,
     cartaoGmg: row.cartaoGmg || '',
     gmgPortatil: row.gmgPortatil || '',
     matrGenesys: row.matrGenesys || '',
@@ -222,12 +242,18 @@ export function EquipesTab({
 }) {
   const [search, setSearch] = useState('');
   const [ufFilters, setUfFilters] = useState<string[]>([]);
+  const [cidadeFilters, setCidadeFilters] = useState<string[]>([]);
   const [cmFilters, setCmFilters] = useState<string[]>([]);
   const [filialFilters, setFilialFilters] = useState<string[]>([]);
+  const [ctoFilters, setCtoFilters] = useState<string[]>([]);
+  const [departamentoFilters, setDepartamentoFilters] = useState<string[]>([]);
   const [segmentoFilters, setSegmentoFilters] = useState<string[]>([]);
   const [funcaoFilters, setFuncaoFilters] = useState<string[]>([]);
   const [situacaoFilters, setSituacaoFilters] = useState<string[]>([]);
   const [visaoFilters, setVisaoFilters] = useState<string[]>([]);
+  const [equipeStatusFilters, setEquipeStatusFilters] = useState<EquipeStatusCategory[]>(
+    DEFAULT_EQUIPE_STATUS_FILTERS
+  );
   const [page, setPage] = useState(1);
 
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
@@ -240,8 +266,13 @@ export function EquipesTab({
     [rows]
   );
 
+  const cidades = useMemo(
+    () => Array.from(new Set(rows.map((r) => r.cidadeAtuacao).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'pt-BR')),
+    [rows]
+  );
+
   const cms = useMemo(
-    () => Array.from(new Set(rows.map((r) => getCm(r)).filter(Boolean))).sort(),
+    () => Array.from(new Set(rows.map((r) => getCm(r)).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'pt-BR')),
     [rows]
   );
 
@@ -250,49 +281,75 @@ export function EquipesTab({
     [rows]
   );
 
+  const ctos = useMemo(
+    () => Array.from(new Set(rows.map((r) => getCto(r)).filter(Boolean))).sort(),
+    [rows]
+  );
+
+  const departamentos = useMemo(
+    () => Array.from(new Set(rows.map((r) => getDepartamento(r)).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'pt-BR')),
+    [rows]
+  );
+
   const segmentos = useMemo(
-    () => Array.from(new Set(rows.map((r) => getSegmento(r)).filter(Boolean))).sort(),
+    () => Array.from(new Set(rows.map((r) => getSegmento(r)).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'pt-BR')),
     [rows]
   );
 
   const funcoes = useMemo(
-    () => Array.from(new Set(rows.map((r) => getFuncao(r) || getCargo(r)).filter(Boolean))).sort(),
+    () =>
+      Array.from(
+        new Set(rows.map((r) => getFuncao(r) || getCargo(r)).filter(Boolean))
+      ).sort((a, b) => a.localeCompare(b, 'pt-BR')),
     [rows]
   );
 
   const situacoes = useMemo(
-    () => Array.from(new Set(rows.map((r) => r.situacao).filter(Boolean))).sort(),
+    () => Array.from(new Set(rows.map((r) => r.situacao).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'pt-BR')),
     [rows]
   );
 
-  const filteredWithIndex = useMemo(() => {
+  const selectedCidadeNormSet = useMemo(
+    () => new Set(cidadeFilters.map((c) => normalizeGeoName(c))),
+    [cidadeFilters]
+  );
+
+  // Base slice before cidadeFilters & equipeStatusFilters (drives map markers so pins dim rather than disappear)
+  const baseFilteredForMapWithIndex = useMemo(() => {
     const q = search.trim().toLowerCase();
     return rows
       .map((row, index) => ({ row, index }))
       .filter(({ row }) => {
         const cm = getCm(row) || 'Sem CM';
         const filial = getFilial(row) || 'Sem filial';
+        const cto = getCto(row) || 'Sem CTO';
+        const depto = getDepartamento(row) || 'Sem depto';
         const seg = getSegmento(row) || 'Sem segmento';
         const funcao = getFuncao(row) || getCargo(row) || 'Não definida';
         const sit = row.situacao || 'Não informada';
+        const statusCat = classifyEquipeStatus(row);
 
         if (ufFilters.length > 0 && !ufFilters.includes(row.uf)) return false;
         if (cmFilters.length > 0 && !cmFilters.includes(cm)) return false;
         if (filialFilters.length > 0 && !filialFilters.includes(filial)) return false;
+        if (ctoFilters.length > 0 && !ctoFilters.includes(cto)) return false;
+        if (departamentoFilters.length > 0 && !departamentoFilters.includes(depto)) return false;
         if (segmentoFilters.length > 0 && !segmentoFilters.includes(seg)) return false;
         if (funcaoFilters.length > 0 && !funcaoFilters.includes(funcao)) return false;
         if (situacaoFilters.length > 0 && !situacaoFilters.includes(sit)) return false;
 
         if (visaoFilters.length > 0) {
           const matchesVisao = visaoFilters.some((v) => {
+            if (v === 'ATIVO') return statusCat === 'ATIVO';
+            if (v === 'A_CONTRATAR') return statusCat === 'A_CONTRATAR';
+            if (v === 'REPOSICAO') return statusCat === 'REPOSICAO';
+            if (v === 'ATESTADO') return statusCat === 'ATESTADO' || statusCat === 'INATIVO';
             if (v === 'GENESYS_OK') return isGenesysOk(row);
             if (v === 'GENESYS_NOK') return isGenesysNok(row);
             if (v === 'COM_AUTENTICADOR') return hasMark(row.autenticadorGenesys);
             if (v === 'CARTAO_GMG') return hasMark(row.cartaoGmg);
             if (v === 'GMG_PORTATIL') return hasMark(row.gmgPortatil);
             if (v === 'COM_VEICULO') return hasVeiculo(row);
-            if (v === 'A_CONTRATAR') return isPosicaoAContratar(row);
-            if (v === 'AFASTADOS') return !isPosicaoAContratar(row) && isAfastadoOuInativo(row);
             return false;
           });
           if (!matchesVisao) return false;
@@ -302,12 +359,14 @@ export function EquipesTab({
         return (
           getIdFunc(row).toLowerCase().includes(q) ||
           getFuncionario(row).toLowerCase().includes(q) ||
+          getDepartamento(row).toLowerCase().includes(q) ||
           getCargo(row).toLowerCase().includes(q) ||
           getFuncao(row).toLowerCase().includes(q) ||
           (row.situacao || '').toLowerCase().includes(q) ||
           (row.escala || '').toLowerCase().includes(q) ||
           (row.cidadeAtuacao || '').toLowerCase().includes(q) ||
           getCm(row).toLowerCase().includes(q) ||
+          getCto(row).toLowerCase().includes(q) ||
           getFilial(row).toLowerCase().includes(q) ||
           getSegmento(row).toLowerCase().includes(q) ||
           (row.email || '').toLowerCase().includes(q) ||
@@ -316,6 +375,7 @@ export function EquipesTab({
           (row.veiculoModelo || '').toLowerCase().includes(q) ||
           (row.veiculoTipo || '').toLowerCase().includes(q) ||
           (row.veiculoPlaca || '').toLowerCase().includes(q) ||
+          getStatusVeiculo(row).toLowerCase().includes(q) ||
           (row.colabCapitalInterior || '').toLowerCase().includes(q) ||
           (row.notebookDesktop || '').toLowerCase().includes(q) ||
           (row.cartaoGmg || '').toLowerCase().includes(q) ||
@@ -334,23 +394,62 @@ export function EquipesTab({
     ufFilters,
     cmFilters,
     filialFilters,
+    ctoFilters,
+    departamentoFilters,
     segmentoFilters,
     funcaoFilters,
     situacaoFilters,
     visaoFilters,
   ]);
 
+  const mapFilteredEquipes = useMemo(
+    () => baseFilteredForMapWithIndex.map(({ row }) => row),
+    [baseFilteredForMapWithIndex]
+  );
+
+  const filteredWithoutStatusWithIndex = useMemo(() => {
+    if (selectedCidadeNormSet.size === 0) return baseFilteredForMapWithIndex;
+    return baseFilteredForMapWithIndex.filter(({ row }) =>
+      selectedCidadeNormSet.has(normalizeGeoName(row.cidadeAtuacao || getCm(row)))
+    );
+  }, [baseFilteredForMapWithIndex, selectedCidadeNormSet]);
+
+  const equipeStatusCounts = useMemo(() => {
+    const counts = createEmptyEquipeStatusCounts();
+    for (const { row } of filteredWithoutStatusWithIndex) {
+      const cat = classifyEquipeStatus(row);
+      if (cat !== 'INATIVO') {
+        counts[cat] += 1;
+      }
+    }
+    return counts;
+  }, [filteredWithoutStatusWithIndex]);
+
+  const filteredWithIndex = useMemo(() => {
+    return filteredWithoutStatusWithIndex.filter(({ row }) => {
+      const cat = classifyEquipeStatus(row);
+      if (cat === 'INATIVO') {
+        return equipeStatusFilters.includes('ATESTADO');
+      }
+      return isEquipeStatusIncluded(cat, equipeStatusFilters);
+    });
+  }, [filteredWithoutStatusWithIndex, equipeStatusFilters]);
+
   useEffect(() => {
     setPage(1);
   }, [
     search,
     ufFilters,
+    cidadeFilters,
     cmFilters,
     filialFilters,
+    ctoFilters,
+    departamentoFilters,
     segmentoFilters,
     funcaoFilters,
     situacaoFilters,
     visaoFilters,
+    equipeStatusFilters,
   ]);
 
   const totalPages = Math.max(1, Math.ceil(filteredWithIndex.length / PAGE_SIZE));
@@ -362,11 +461,25 @@ export function EquipesTab({
 
   const metrics = useMemo(() => {
     const total = filteredWithIndex.length;
-    const aContratar = filteredWithIndex.filter(({ row }) => isPosicaoAContratar(row)).length;
-    const afastados = filteredWithIndex.filter(
-      ({ row }) => !isPosicaoAContratar(row) && isAfastadoOuInativo(row)
-    ).length;
-    const ativos = Math.max(0, total - aContratar - afastados);
+    let ativos = 0;
+    let atestado = 0;
+    let aContratar = 0;
+    let reposicao = 0;
+    let manutencaoVeic = 0;
+
+    for (const { row } of filteredWithIndex) {
+      const cat = classifyEquipeStatus(row);
+      if (cat === 'ATIVO') ativos += 1;
+      else if (cat === 'ATESTADO' || cat === 'INATIVO') atestado += 1;
+      else if (cat === 'A_CONTRATAR') aContratar += 1;
+      else if (cat === 'REPOSICAO') reposicao += 1;
+
+      if (normalizeText(getStatusVeiculo(row)).includes('MANUTENC')) {
+        manutencaoVeic += 1;
+      }
+    }
+
+    const totalVagas = aContratar + reposicao;
     const veiculos = filteredWithIndex.filter(({ row }) => hasVeiculo(row)).length;
     const cartaoGmg = filteredWithIndex.filter(({ row }) => hasMark(row.cartaoGmg)).length;
     const gmgPortatil = filteredWithIndex.filter(({ row }) => hasMark(row.gmgPortatil)).length;
@@ -386,9 +499,12 @@ export function EquipesTab({
     return {
       total,
       ativos,
+      atestado,
       aContratar,
-      afastados,
+      reposicao,
+      totalVagas,
       veiculos,
+      manutencaoVeic,
       cartaoGmg,
       gmgPortatil,
       genesysOk,
@@ -422,28 +538,38 @@ export function EquipesTab({
         value,
         colorClass: 'bg-slate-700 dark:bg-slate-400',
       }))
-      .sort((a, b) => b.value - a.value)
-      .slice(0, 8);
+      .sort((a, b) => b.value - a.value || a.label.localeCompare(b.label, 'pt-BR'));
   }, [filteredWithIndex]);
+
+  const hasStatusRestriction =
+    equipeStatusFilters.length !== DEFAULT_EQUIPE_STATUS_FILTERS.length;
 
   const hasActiveFilters =
     ufFilters.length > 0 ||
+    cidadeFilters.length > 0 ||
     cmFilters.length > 0 ||
     filialFilters.length > 0 ||
+    ctoFilters.length > 0 ||
+    departamentoFilters.length > 0 ||
     segmentoFilters.length > 0 ||
     funcaoFilters.length > 0 ||
     situacaoFilters.length > 0 ||
     visaoFilters.length > 0 ||
+    hasStatusRestriction ||
     Boolean(search);
 
   const clearAllFilters = () => {
     setUfFilters([]);
+    setCidadeFilters([]);
     setCmFilters([]);
     setFilialFilters([]);
+    setCtoFilters([]);
+    setDepartamentoFilters([]);
     setSegmentoFilters([]);
     setFuncaoFilters([]);
     setSituacaoFilters([]);
     setVisaoFilters([]);
+    setEquipeStatusFilters(DEFAULT_EQUIPE_STATUS_FILTERS);
     setSearch('');
   };
 
@@ -464,11 +590,12 @@ export function EquipesTab({
     if (!draft) return;
     setSaving(true);
     try {
-      const label = getFuncionario(draft) || getIdFunc(draft);
+      const normalized = normalizeEquipeDraft(draft);
+      const label = getFuncionario(normalized) || getIdFunc(normalized) || normalized.situacao;
       if (isNew) {
-        await onAddRow(draft, `Novo colaborador adicionado: ${label}`);
+        await onAddRow(normalized, `Novo colaborador adicionado: ${label}`);
       } else if (editingIndex !== null) {
-        await onSaveRow(editingIndex, draft, `Cadastro atualizado: ${label}`);
+        await onSaveRow(editingIndex, normalized, `Cadastro atualizado: ${label}`);
       }
       setDraft(null);
       setEditingIndex(null);
@@ -479,18 +606,19 @@ export function EquipesTab({
 
   const handleExportCsv = () => {
     exportRowsToCsv(
-      'equipes-vco-export.csv',
+      'estrutura-vivo-mt-equipes.csv',
       filteredWithIndex.map(({ row }) => ({
+        FILIAL: getFilial(row),
         'ID FUNC.': getIdFunc(row),
         'FUNCIONÁRIO': getFuncionario(row),
-        CARGO: getCargo(row),
-        'FUNÇÃO': getFuncao(row),
+        DEPARTAMENTO: getDepartamento(row),
+        'FUNÇÃO': getFuncao(row) || getCargo(row),
         'SITUAÇÃO': row.situacao || '',
         ESCALA: row.escala || '',
         UF: row.uf || '',
         'CIDADE ATUAÇÃO': row.cidadeAtuacao || '',
         CM: getCm(row),
-        FILIAL: getFilial(row),
+        CTO: getCto(row),
         SEGMENTO: getSegmento(row),
         'Colab. Capital / Int.': row.colabCapitalInterior || '',
         'E-mail': row.email || '',
@@ -502,7 +630,8 @@ export function EquipesTab({
         'VEÍCULO TIPO NECESSÁRIO': row.veiculoTipoNecessario || '',
         'VEÍCULO PLACA': row.veiculoPlaca || '',
         'VEÍCULO ANO': row.veiculoAno || '',
-        'OBS. SUP.': getObs(row),
+        STATUS: getStatusVeiculo(row),
+        'OBS. VEÍCULO': getObs(row),
         'CARTÃO GMG': row.cartaoGmg || '',
         'GMG PORTÁTIL': row.gmgPortatil || '',
         'Matr. GENESYS': row.matrGenesys || '',
@@ -530,23 +659,23 @@ export function EquipesTab({
           </p>
           <p className="mt-1 text-xs tabular-nums text-slate-500 dark:text-slate-400">
             {metrics.ativos.toLocaleString('pt-BR')} ativos ·{' '}
-            {metrics.aContratar.toLocaleString('pt-BR')} a contratar
-            {metrics.afastados > 0 ? ` · ${metrics.afastados} afast.` : ''}
+            {metrics.aContratar.toLocaleString('pt-BR')} a contratar ·{' '}
+            {metrics.reposicao.toLocaleString('pt-BR')} reposição
+            {metrics.atestado > 0 ? ` · ${metrics.atestado} afast.` : ''}
           </p>
         </div>
 
         <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-            <span>Posições em Aberto (A Contratar)</span>
-            <UserMinus className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+            <span>Vagas (A Contratar / Reposição)</span>
+            <UserPlus className="h-4 w-4 text-violet-600 dark:text-violet-400" />
           </div>
           <p className="mt-2 font-display text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-            {metrics.aContratar.toLocaleString('pt-BR')}
+            {metrics.totalVagas.toLocaleString('pt-BR')}
           </p>
           <p className="mt-1 text-xs tabular-nums text-slate-500 dark:text-slate-400">
-            {metrics.afastados > 0
-              ? `${metrics.afastados} afastados/inativos · somadas à relação geral`
-              : 'Contabilizadas na relação geral'}
+            {metrics.aContratar} a contratar · {metrics.reposicao} reposição
+            {metrics.atestado > 0 ? ` · ${metrics.atestado} afast.` : ''}
           </p>
         </div>
 
@@ -560,6 +689,7 @@ export function EquipesTab({
           </p>
           <p className="mt-1 text-xs tabular-nums text-slate-500 dark:text-slate-400">
             {metrics.cartaoGmg} Cartão GMG · {metrics.gmgPortatil} GMG Portátil
+            {metrics.manutencaoVeic > 0 ? ` · ${metrics.manutencaoVeic} manut.` : ''}
           </p>
         </div>
 
@@ -577,26 +707,74 @@ export function EquipesTab({
         </div>
       </div>
 
-      {/* Charts */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <HorizontalRankedBars
-          title="Efetivo por CM"
-          subtitle="Clique em um ou mais CMs para filtrar a tabela"
-          items={cmChart}
-          totalValue={filteredWithIndex.length}
-          selectedLabels={cmFilters}
-          onSelect={(label) => setCmFilters((prev) => toggleItem(prev, label))}
-          onClear={() => setCmFilters([])}
+      {/* Status Separation Bar (Ativos, Atestado, A Contratar, Reposição) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
+        <EquipeStatusFilterBar
+          selected={equipeStatusFilters}
+          onChange={setEquipeStatusFilters}
+          counts={equipeStatusCounts}
         />
-        <HorizontalRankedBars
-          title="Distribuição por Função / Cargo"
-          subtitle="Clique em uma ou mais funções para filtrar"
-          items={funcaoChart}
-          totalValue={filteredWithIndex.length}
-          selectedLabels={funcaoFilters}
-          onSelect={(label) => setFuncaoFilters((prev) => toggleItem(prev, label))}
-          onClear={() => setFuncaoFilters([])}
-        />
+        {hasActiveFilters && (
+          <button
+            type="button"
+            onClick={clearAllFilters}
+            className="text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
+          >
+            Limpar todos os filtros
+          </button>
+        )}
+      </div>
+
+      {/* Charts + Geographic Field Map */}
+      <div className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-12">
+        <div className="flex flex-col gap-4 lg:col-span-6">
+          <HorizontalRankedBars
+            title="Efetivo por CM"
+            subtitle="Clique em um ou mais CMs para filtrar mapa e tabela"
+            items={cmChart}
+            totalValue={filteredWithIndex.length}
+            selectedLabels={cmFilters}
+            onSelect={(label) => setCmFilters((prev) => toggleItem(prev, label))}
+            onClear={() => setCmFilters([])}
+          />
+          <HorizontalRankedBars
+            title="Distribuição por Função"
+            subtitle={
+              funcaoChart.length > 0
+                ? `${funcaoChart.length} ${funcaoChart.length === 1 ? 'função' : 'funções'} · Clique em uma ou mais para filtrar`
+                : 'Clique em uma ou mais funções para filtrar'
+            }
+            items={funcaoChart}
+            totalValue={filteredWithIndex.length}
+            selectedLabels={funcaoFilters}
+            onSelect={(label) => setFuncaoFilters((prev) => toggleItem(prev, label))}
+            onClear={() => setFuncaoFilters([])}
+            maxListHeightClass="max-h-[280px]"
+          />
+        </div>
+
+        <div className="lg:col-span-6">
+          <BrazilGoogleMapCard
+            mode="equipes"
+            defaultFocusMode="active"
+            localities={[]}
+            equipes={mapFilteredEquipes}
+            selectedUfs={ufFilters}
+            selectedLocalidades={cidadeFilters}
+            selectedCms={cmFilters}
+            selectedEquipeStatuses={equipeStatusFilters}
+            onChangeEquipeStatuses={setEquipeStatusFilters}
+            onSelectUf={(uf) => setUfFilters((prev) => toggleItem(prev, uf))}
+            onSelectLocalidade={(cidade) =>
+              setCidadeFilters((prev) => toggleCityItem(prev, cidade))
+            }
+            onSelectCm={(cm) => setCmFilters((prev) => toggleItem(prev, cm))}
+            onClearLocation={() => {
+              setUfFilters([]);
+              setCidadeFilters([]);
+            }}
+          />
+        </div>
       </div>
 
       {/* Table Toolbar & Filters */}
@@ -609,7 +787,7 @@ export function EquipesTab({
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Buscar funcionário, ID FUNC., cargo, cidade, placa, GENESYS..."
+                placeholder="Buscar funcionário, ID FUNC., função, cidade, placa, GENESYS..."
                 className="w-full rounded-md border border-slate-200 bg-slate-50 py-1.5 pl-9 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:bg-slate-900"
               />
             </div>
@@ -622,7 +800,18 @@ export function EquipesTab({
               options={ufs.map((u) => ({ value: u, label: u }))}
               selected={ufFilters}
               onChange={setUfFilters}
-              className="min-w-[115px]"
+              className="min-w-[105px]"
+            />
+
+            <MultiSelectFilter
+              variant="toolbar"
+              accent="blue"
+              prefix="Cidade"
+              placeholder="Todas"
+              options={cidades.map((c) => ({ value: c, label: c }))}
+              selected={cidadeFilters}
+              onChange={setCidadeFilters}
+              className="min-w-[145px]"
             />
 
             <MultiSelectFilter
@@ -633,7 +822,7 @@ export function EquipesTab({
               options={cms.map((c) => ({ value: c, label: c }))}
               selected={cmFilters}
               onChange={setCmFilters}
-              className="min-w-[135px]"
+              className="min-w-[130px]"
             />
 
             <MultiSelectFilter
@@ -644,8 +833,34 @@ export function EquipesTab({
               options={filiais.map((f) => ({ value: f, label: f }))}
               selected={filialFilters}
               onChange={setFilialFilters}
-              className="min-w-[135px]"
+              className="min-w-[115px]"
             />
+
+            {ctos.length > 0 && (
+              <MultiSelectFilter
+                variant="toolbar"
+                accent="blue"
+                prefix="CTO"
+                placeholder="Todos"
+                options={ctos.map((c) => ({ value: c, label: c }))}
+                selected={ctoFilters}
+                onChange={setCtoFilters}
+                className="min-w-[115px]"
+              />
+            )}
+
+            {departamentos.length > 0 && (
+              <MultiSelectFilter
+                variant="toolbar"
+                accent="blue"
+                prefix="Depto"
+                placeholder="Todos"
+                options={departamentos.map((d) => ({ value: d, label: d }))}
+                selected={departamentoFilters}
+                onChange={setDepartamentoFilters}
+                className="min-w-[145px]"
+              />
+            )}
 
             <MultiSelectFilter
               variant="toolbar"
@@ -666,7 +881,7 @@ export function EquipesTab({
               options={funcoes.map((f) => ({ value: f, label: f }))}
               selected={funcaoFilters}
               onChange={setFuncaoFilters}
-              className="min-w-[165px]"
+              className="min-w-[155px]"
             />
 
             <MultiSelectFilter
@@ -677,7 +892,7 @@ export function EquipesTab({
               options={situacoes.map((s) => ({ value: s, label: s }))}
               selected={situacaoFilters}
               onChange={setSituacaoFilters}
-              className="min-w-[135px]"
+              className="min-w-[145px]"
             />
 
             <MultiSelectFilter
@@ -686,8 +901,10 @@ export function EquipesTab({
               prefix="Visão"
               placeholder="Todos"
               options={[
-                { value: 'A_CONTRATAR', label: 'Em Aberto (A Contratar)' },
-                { value: 'AFASTADOS', label: 'Afastados / Inativos' },
+                { value: 'ATIVO', label: 'Somente Ativos' },
+                { value: 'A_CONTRATAR', label: 'A Contratar (Nova Posição)' },
+                { value: 'REPOSICAO', label: 'Vaga Reposição' },
+                { value: 'ATESTADO', label: 'Atestado / Afastados' },
                 { value: 'GENESYS_OK', label: 'GENESYS OK' },
                 { value: 'GENESYS_NOK', label: 'GENESYS NOK / Pendente' },
                 { value: 'COM_AUTENTICADOR', label: 'Com Autenticador GENESYS' },
@@ -712,7 +929,7 @@ export function EquipesTab({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700">
               <CloudUpload className="h-3.5 w-3.5" />
               Importar Planilha
               <input
@@ -730,7 +947,7 @@ export function EquipesTab({
             <button
               type="button"
               onClick={handleExportCsv}
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
             >
               <Download className="h-3.5 w-3.5" />
               Exportar CSV
@@ -739,7 +956,7 @@ export function EquipesTab({
             <button
               type="button"
               onClick={openNew}
-              className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
             >
               <Plus className="h-3.5 w-3.5" />
               Novo Registro
@@ -754,13 +971,13 @@ export function EquipesTab({
               <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
                 <th className="px-3.5 py-3">ID FUNC. / Situação</th>
                 <th className="px-3.5 py-3">Funcionário / E-mail</th>
-                <th className="px-3.5 py-3">Cargo / Função / Escala</th>
+                <th className="px-3.5 py-3">Função / Depto / Escala</th>
                 <th className="px-3.5 py-3">Localização & Lotação</th>
                 <th className="px-3.5 py-3">Contatos & TI</th>
-                <th className="px-3.5 py-3">Veículo</th>
+                <th className="px-3.5 py-3">Veículo & Status</th>
                 <th className="px-3.5 py-3 text-center">GMG</th>
                 <th className="px-3.5 py-3">GENESYS</th>
-                <th className="px-3.5 py-3">Obs. Sup.</th>
+                <th className="px-3.5 py-3">Obs. Veículo</th>
                 <th className="px-3.5 py-3 text-right">Ações</th>
               </tr>
             </thead>
@@ -780,18 +997,33 @@ export function EquipesTab({
                 pagedRows.map(({ row, index }) => {
                   const idFunc = getIdFunc(row);
                   const funcionario = getFuncionario(row);
+                  const depto = getDepartamento(row);
                   const cargo = getCargo(row);
                   const funcao = getFuncao(row);
                   const cm = getCm(row);
+                  const cto = getCto(row);
                   const filial = getFilial(row);
                   const seg = getSegmento(row);
                   const linhaCorp = getLinhaCorp(row);
                   const telPart = getTelefonePart(row);
+                  const statusVeic = getStatusVeiculo(row);
                   const obs = getObs(row);
-                  const aContratar = isPosicaoAContratar(row);
-                  const afastado = !aContratar && isAfastadoOuInativo(row);
+                  const statusCat = classifyEquipeStatus(row);
+                  const isVacancy =
+                    statusCat === 'A_CONTRATAR' || statusCat === 'REPOSICAO';
+                  const isAfastado = statusCat === 'ATESTADO' || statusCat === 'INATIVO';
                   const genOk = isGenesysOk(row);
                   const genNok = isGenesysNok(row);
+                  const veicManut = normalizeText(statusVeic).includes('MANUTENC');
+
+                  const situacaoBadgeClass =
+                    statusCat === 'REPOSICAO'
+                      ? 'bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                      : isVacancy
+                        ? 'bg-violet-50 text-violet-700 dark:bg-violet-950/60 dark:text-violet-300'
+                        : isAfastado
+                          ? 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                          : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300';
 
                   return (
                     <tr
@@ -803,28 +1035,22 @@ export function EquipesTab({
                           {idFunc || '—'}
                         </div>
                         <span
-                          className={`mt-1 inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                            aContratar
-                              ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
-                              : afastado
-                                ? 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
-                                : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                          }`}
+                          className={`mt-1 inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium ${situacaoBadgeClass}`}
                         >
-                          {aContratar
-                            ? normalizeText(row.situacao).includes('CONTRATAR') ||
-                              normalizeText(row.situacao).includes('VAGA')
-                              ? row.situacao
-                              : 'A Contratar'
-                            : afastado
-                              ? row.situacao || 'Afastado'
-                              : row.situacao || 'ATIVO'}
+                          {row.situacao ||
+                            (statusCat === 'REPOSICAO'
+                              ? 'Reposição'
+                              : isVacancy
+                                ? 'A Contratar'
+                                : isAfastado
+                                  ? 'Afastado'
+                                  : 'ATIVO')}
                         </span>
                       </td>
 
                       <td className="max-w-[230px] px-3.5 py-2.5">
                         <div className="font-medium text-slate-900 dark:text-slate-100">
-                          {funcionario || (aContratar ? 'A Contratar' : 'Não informado')}
+                          {funcionario || (isVacancy ? row.situacao || 'Vaga em aberto' : 'Não informado')}
                         </div>
                         {row.email && (
                           <div className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
@@ -839,12 +1065,18 @@ export function EquipesTab({
                       </td>
 
                       <td className="max-w-[220px] px-3.5 py-2.5">
-                        <div className="truncate font-medium text-slate-700 dark:text-slate-200" title={funcao || cargo}>
+                        <div
+                          className="truncate font-medium text-slate-700 dark:text-slate-200"
+                          title={funcao || cargo}
+                        >
                           {funcao || cargo || '—'}
                         </div>
-                        {cargo && cargo !== funcao && (
-                          <div className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400" title={cargo}>
-                            Cargo: {cargo}
+                        {(depto || (cargo && cargo !== funcao)) && (
+                          <div
+                            className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400"
+                            title={depto || cargo}
+                          >
+                            {depto || `Cargo: ${cargo}`}
                           </div>
                         )}
                         {row.escala && (
@@ -860,7 +1092,12 @@ export function EquipesTab({
                           {row.cidadeAtuacao ? ` · ${row.cidadeAtuacao}` : ''}
                         </div>
                         <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                          {[cm ? `CM: ${cm}` : '', filial && filial !== cm ? filial : '', seg]
+                          {[
+                            cm ? `CM: ${cm}` : '',
+                            cto ? `CTO: ${cto}` : '',
+                            filial ? `Filial ${filial}` : '',
+                            seg,
+                          ]
                             .filter(Boolean)
                             .join(' · ') || '—'}
                         </div>
@@ -871,7 +1108,9 @@ export function EquipesTab({
                           <>
                             {linhaCorp && <div>Corp: {linhaCorp}</div>}
                             {telPart && (
-                              <div className="text-slate-500 dark:text-slate-400">Part: {telPart}</div>
+                              <div className="text-slate-500 dark:text-slate-400">
+                                Part: {telPart}
+                              </div>
                             )}
                             {(row.notebookDesktop || row.possuiComputador) && (
                               <div className="font-sans text-[10px] text-slate-400 dark:text-slate-500">
@@ -884,18 +1123,35 @@ export function EquipesTab({
                         )}
                       </td>
 
-                      <td className="max-w-[190px] px-3.5 py-2.5 text-slate-600 dark:text-slate-300">
+                      <td className="max-w-[205px] px-3.5 py-2.5 text-slate-600 dark:text-slate-300">
                         {row.veiculoModelo ||
                         row.veiculoTipo ||
                         row.veiculoPlaca ||
                         row.veiculoTipoNecessario ||
-                        row.veiculoAno ? (
+                        row.veiculoAno ||
+                        statusVeic ? (
                           <div>
                             <div className="truncate font-medium">
-                              {[row.veiculoModelo, row.veiculoTipo].filter(Boolean).join(' · ') || 'Veículo'}
+                              {[row.veiculoModelo, row.veiculoTipo].filter(Boolean).join(' · ') ||
+                                'Veículo'}
                             </div>
-                            <div className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
-                              {[row.veiculoPlaca, row.veiculoAno].filter(Boolean).join(' · ')}
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                              <span>
+                                {[row.veiculoPlaca, row.veiculoAno].filter(Boolean).join(' · ')}
+                              </span>
+                              {statusVeic && (
+                                <span
+                                  className={`rounded px-1 py-0.5 font-sans text-[9px] font-semibold uppercase ${
+                                    veicManut
+                                      ? 'bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                                      : normalizeText(statusVeic) === 'ATIVO'
+                                        ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                        : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                                  }`}
+                                >
+                                  {statusVeic}
+                                </span>
+                              )}
                             </div>
                             {row.veiculoTipoNecessario && (
                               <div className="mt-0.5 truncate text-[10px] text-slate-400 dark:text-slate-500">
@@ -1002,7 +1258,10 @@ export function EquipesTab({
 
                       <td className="max-w-[180px] px-3.5 py-2.5">
                         {obs ? (
-                          <div className="truncate text-[11px] text-slate-500 dark:text-slate-400" title={obs}>
+                          <div
+                            className="truncate text-[11px] text-slate-500 dark:text-slate-400"
+                            title={obs}
+                          >
                             {obs}
                           </div>
                         ) : (
@@ -1065,7 +1324,7 @@ export function EquipesTab({
         )}
       </div>
 
-      {/* Edit / Add Modal (All 31 Columns) */}
+      {/* Edit / Add Modal (33 Columns Estrutura VIVO MT) */}
       {draft && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-[1px]">
           <form
@@ -1075,8 +1334,8 @@ export function EquipesTab({
             <div className="flex items-center justify-between border-b border-slate-200 pb-3 dark:border-slate-800">
               <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
                 {isNew
-                  ? 'Novo Colaborador (31 colunas)'
-                  : `Editar: ${getFuncionario(draft) || getIdFunc(draft)}`}
+                  ? 'Novo Colaborador (33 colunas)'
+                  : `Editar: ${getFuncionario(draft) || getIdFunc(draft) || draft.situacao}`}
               </h3>
               <button
                 type="button"
@@ -1096,12 +1355,37 @@ export function EquipesTab({
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <label className="text-xs">
                     <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
+                      FILIAL
+                    </span>
+                    <input
+                      type="text"
+                      value={draft.filial}
+                      onChange={(e) => setDraft({ ...draft, filial: e.target.value })}
+                      className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </label>
+
+                  <label className="text-xs">
+                    <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
                       ID FUNC.
                     </span>
                     <input
                       type="text"
                       value={draft.idFunc}
                       onChange={(e) => setDraft({ ...draft, idFunc: e.target.value })}
+                      className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </label>
+
+                  <label className="text-xs">
+                    <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
+                      SITUAÇÃO
+                    </span>
+                    <input
+                      type="text"
+                      value={draft.situacao}
+                      onChange={(e) => setDraft({ ...draft, situacao: e.target.value })}
+                      placeholder="Ex: ATIVO, NOVA POSIÇÃO, VAGA REPOSIÇÃO"
                       className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
                     />
                   </label>
@@ -1121,12 +1405,12 @@ export function EquipesTab({
 
                   <label className="text-xs">
                     <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                      CARGO
+                      DEPARTAMENTO
                     </span>
                     <input
                       type="text"
-                      value={draft.cargo}
-                      onChange={(e) => setDraft({ ...draft, cargo: e.target.value })}
+                      value={draft.departamento || ''}
+                      onChange={(e) => setDraft({ ...draft, departamento: e.target.value })}
                       className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
                     />
                   </label>
@@ -1139,18 +1423,6 @@ export function EquipesTab({
                       type="text"
                       value={draft.funcao}
                       onChange={(e) => setDraft({ ...draft, funcao: e.target.value })}
-                      className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
-                    />
-                  </label>
-
-                  <label className="text-xs">
-                    <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                      SITUAÇÃO
-                    </span>
-                    <input
-                      type="text"
-                      value={draft.situacao}
-                      onChange={(e) => setDraft({ ...draft, situacao: e.target.value })}
                       className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
                     />
                   </label>
@@ -1207,12 +1479,12 @@ export function EquipesTab({
 
                   <label className="text-xs">
                     <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                      FILIAL
+                      CTO
                     </span>
                     <input
                       type="text"
-                      value={draft.filial}
-                      onChange={(e) => setDraft({ ...draft, filial: e.target.value })}
+                      value={draft.cto || ''}
+                      onChange={(e) => setDraft({ ...draft, cto: e.target.value })}
                       className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
                     />
                   </label>
@@ -1229,7 +1501,7 @@ export function EquipesTab({
                     />
                   </label>
 
-                  <label className="text-xs sm:col-span-3">
+                  <label className="text-xs sm:col-span-2">
                     <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
                       Colab. Capital / Int.
                     </span>
@@ -1371,6 +1643,19 @@ export function EquipesTab({
 
                   <label className="text-xs">
                     <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
+                      STATUS (Veículo)
+                    </span>
+                    <input
+                      type="text"
+                      value={draft.statusVeiculo || ''}
+                      onChange={(e) => setDraft({ ...draft, statusVeiculo: e.target.value })}
+                      placeholder="Ex: ATIVO, MANUTENÇÃO"
+                      className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </label>
+
+                  <label className="text-xs">
+                    <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
                       CARTÃO GMG
                     </span>
                     <input
@@ -1393,14 +1678,20 @@ export function EquipesTab({
                     />
                   </label>
 
-                  <label className="text-xs sm:col-span-2">
+                  <label className="text-xs sm:col-span-3">
                     <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                      OBS. SUP.
+                      OBS. VEÍCULO
                     </span>
                     <input
                       type="text"
-                      value={draft.obsSup}
-                      onChange={(e) => setDraft({ ...draft, obsSup: e.target.value })}
+                      value={draft.obsVeiculo ?? draft.obsSup}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          obsVeiculo: e.target.value,
+                          obsSup: e.target.value,
+                        })
+                      }
                       className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
                     />
                   </label>

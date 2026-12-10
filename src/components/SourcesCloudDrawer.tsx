@@ -32,6 +32,7 @@ export function SourcesCloudDrawer({
   autoSync,
   isAuthenticated,
   syncingKey,
+  localStatus,
   onToggleAutoSync,
   onSyncFromServerSource,
   onUploadFile,
@@ -46,6 +47,9 @@ export function SourcesCloudDrawer({
   autoSync: boolean;
   isAuthenticated: boolean;
   syncingKey: DatasetKey | 'all' | null;
+  localStatus?: Partial<
+    Record<DatasetKey, { rowCount: number; fileName: string; pendingCloudUpload?: boolean }>
+  >;
   onToggleAutoSync: (next: boolean) => void;
   onSyncFromServerSource: (key: DatasetKey) => Promise<void>;
   onUploadFile: (key: DatasetKey, file: File) => Promise<void>;
@@ -68,7 +72,7 @@ export function SourcesCloudDrawer({
               Fontes de Dados &amp; Salvamento em Nuvem
             </h2>
             <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-              Monitoramento automático dos arquivos de origem, importação de planilhas e histórico na nuvem.
+              Todas as bases iniciam zeradas. Após a primeira importação, os dados são salvos automaticamente na nuvem.
             </p>
           </div>
           <button
@@ -100,8 +104,8 @@ export function SourcesCloudDrawer({
                 </p>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                   {isAuthenticated
-                    ? 'Toda planilha enviada ou alteração salva é sincronizada automaticamente na nuvem e disponibilizada em qualquer dispositivo.'
-                    : 'A última base enviada já fica disponível para outros dispositivos. Conecte sua conta Google para sincronização permanente no Firestore.'}
+                    ? 'As bases iniciam zeradas e, a partir da primeira importação ou edição, toda alteração é salva automaticamente na nuvem entre dispositivos.'
+                    : 'As bases iniciam zeradas. Após a primeira planilha enviada, os dados já ficam salvos no servidor; conecte sua conta Google para sincronização permanente no Firestore.'}
                 </p>
               </div>
             </div>
@@ -137,13 +141,24 @@ export function SourcesCloudDrawer({
             {keys.map((key) => {
               const src = manifest[key];
               const cloud = cloudMetas[key];
+              const localInfo = localStatus?.[key];
+              const isCloudZeroed = !cloud || cloud.sourceHash === 'empty:zeroed' || cloud.rowCount === 0;
+              const cloudActive = Boolean(cloud && !isCloudZeroed);
               const isOutOfSync =
+                Boolean(src?.exists) &&
                 Boolean(src?.hash) &&
                 Boolean(cloud?.sourceHash) &&
                 cloud?.sourceType === 'local_file' &&
                 src?.hash !== getBaseSourceHash(cloud?.sourceHash);
               const externalUrlVal = urlInputs[key] ?? cloud?.externalUrl ?? '';
               const isBusy = syncingKey === key || syncingKey === 'all';
+              const activeFileName =
+                localInfo?.fileName || (cloudActive ? cloud?.sourceName : '') || (src?.exists ? src.fileName : '');
+              const hasAnyRows = (localInfo?.rowCount ?? 0) > 0 || cloudActive;
+              const canManualSync =
+                Boolean(localInfo?.pendingCloudUpload && (localInfo?.rowCount ?? 0) > 0) ||
+                Boolean(cloud?.externalUrl) ||
+                Boolean(src?.exists);
 
               return (
                 <div
@@ -158,41 +173,70 @@ export function SourcesCloudDrawer({
                           <span className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
                             {DATASET_LABELS[key]}
                           </span>
+                          {!hasAnyRows && (
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                              Base zerada
+                            </span>
+                          )}
                           {isOutOfSync && (
                             <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950 dark:text-amber-300">
                               Arquivo alterado
                             </span>
                           )}
                         </div>
-                        <p className="mt-0.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                          Origem: {cloud?.sourceName || src?.fileName || '—'} • Hash:{' '}
-                          {(cloud?.sourceHash || src?.hash || '').slice(0, 10) || '—'}
-                        </p>
-                        {cloud && (
-                          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                            Nuvem: {cloud.rowCount.toLocaleString('pt-BR')} registros •{' '}
-                            {cloud.updatedAtMs
-                              ? new Date(cloud.updatedAtMs).toLocaleString('pt-BR')
-                              : 'Sincronizado'}
+                        {!hasAnyRows ? (
+                          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                            Nenhuma planilha importada ainda. Envie um arquivo ou sincronize um link abaixo.
                           </p>
+                        ) : (
+                          <>
+                            <p className="mt-0.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                              Origem: {activeFileName || '—'} • Hash:{' '}
+                              {(cloudActive ? cloud?.sourceHash : '')?.slice(0, 10) || 'local'}
+                            </p>
+                            {cloudActive && cloud ? (
+                              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                Nuvem: {cloud.rowCount.toLocaleString('pt-BR')} registros •{' '}
+                                {cloud.updatedAtMs
+                                  ? new Date(cloud.updatedAtMs).toLocaleString('pt-BR')
+                                  : 'Sincronizado'}
+                              </p>
+                            ) : (
+                              localInfo &&
+                              localInfo.rowCount > 0 && (
+                                <p className="mt-0.5 text-[11px] text-amber-600 dark:text-amber-400 tabular-nums">
+                                  Importado ({localInfo.rowCount.toLocaleString('pt-BR')} registros) •{' '}
+                                  {isAuthenticated
+                                    ? 'Sincronizando com a nuvem...'
+                                    : 'Salvo no servidor · conecte Google para nuvem permanente'}
+                                </p>
+                              )
+                            )}
+                          </>
                         )}
                       </div>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => onSyncFromServerSource(key)}
-                        className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium disabled:opacity-50 ${
-                          isOutOfSync && isAuthenticated
-                            ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300 dark:hover:bg-amber-900/60'
-                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
-                        }`}
-                      >
-                        <RefreshCw className={`h-3.5 w-3.5 ${isBusy ? 'animate-spin' : ''}`} />
-                        {isOutOfSync && isAuthenticated ? 'Salvar na Nuvem' : 'Recarregar Origem'}
-                      </button>
+                      {canManualSync && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => onSyncFromServerSource(key)}
+                          className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium disabled:opacity-50 ${
+                            (isOutOfSync || localInfo?.pendingCloudUpload) && isAuthenticated
+                              ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300 dark:hover:bg-amber-900/60'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
+                          }`}
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${isBusy ? 'animate-spin' : ''}`} />
+                          {(isOutOfSync || localInfo?.pendingCloudUpload) && isAuthenticated
+                            ? 'Salvar na Nuvem'
+                            : cloud?.externalUrl
+                              ? 'Atualizar Link'
+                              : 'Recarregar Origem'}
+                        </button>
+                      )}
 
                       <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-blue-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-blue-700">
                         <CloudUpload className="h-3.5 w-3.5" />

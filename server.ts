@@ -30,9 +30,9 @@ interface SourceManifestItem {
 const SOURCES: SourceDefinition[] = [
   {
     key: 'equipes',
-    label: 'Equipes Operação VIVO MT-MS',
-    fileName: 'Relação de Equipes Operação VIVO_MT-MS.csv',
-    relativePath: 'public/assets/aistudio/Rela__o_de_Equipes_Opera__o_VIVO_MT-MS_ae33e2c7',
+    label: 'Estrutura VIVO MT (Equipes)',
+    fileName: 'Estrutrura_VIVO_MT.csv',
+    relativePath: 'public/assets/aistudio/Estrutrura_VIVO_MT_5f36aa92',
   },
   {
     key: 'incidentes',
@@ -126,34 +126,15 @@ function computeManifest(): Record<DatasetKey, SourceManifestItem> {
   const result = {} as Record<DatasetKey, SourceManifestItem>;
 
   for (const src of SOURCES) {
-    const absPath = path.resolve(WORKSPACE_ROOT, src.relativePath);
-    if (!fs.existsSync(absPath)) {
-      result[src.key] = {
-        key: src.key,
-        label: src.label,
-        fileName: src.fileName,
-        exists: false,
-        size: 0,
-        mtimeMs: 0,
-        hash: 'missing',
-        updatedIso: new Date(0).toISOString(),
-      };
-      continue;
-    }
-
-    const stats = fs.statSync(absPath);
-    const buffer = fs.readFileSync(absPath);
-    const hash = crypto.createHash('sha256').update(buffer).digest('hex');
-
     result[src.key] = {
       key: src.key,
       label: src.label,
-      fileName: src.fileName,
-      exists: true,
-      size: stats.size,
-      mtimeMs: stats.mtimeMs,
-      hash,
-      updatedIso: new Date(stats.mtimeMs).toISOString(),
+      fileName: '',
+      exists: false,
+      size: 0,
+      mtimeMs: 0,
+      hash: '',
+      updatedIso: new Date(0).toISOString(),
     };
   }
 
@@ -361,45 +342,6 @@ async function startServer() {
   let currentManifest = computeManifest();
   const sseClients = new Set<Response>();
 
-  const broadcastManifestIfChanged = () => {
-    try {
-      const nextManifest = computeManifest();
-      const changedKeys: DatasetKey[] = [];
-      for (const src of SOURCES) {
-        if (nextManifest[src.key].hash !== currentManifest[src.key].hash) {
-          changedKeys.push(src.key);
-        }
-      }
-      if (changedKeys.length > 0) {
-        currentManifest = nextManifest;
-        const payload = JSON.stringify({
-          type: 'sources_changed',
-          changedKeys,
-          sources: currentManifest,
-          timestamp: Date.now(),
-        });
-        for (const client of sseClients) {
-          client.write(`event: manifest\ndata: ${payload}\n\n`);
-        }
-      }
-    } catch (err) {
-      console.error('Error checking source files:', err);
-    }
-  };
-
-  // Watch source directory + fallback interval for atomic saves
-  const sourceDir = path.resolve(WORKSPACE_ROOT, 'public/assets/aistudio');
-  if (fs.existsSync(sourceDir)) {
-    try {
-      fs.watch(sourceDir, { persistent: false }, () => {
-        setTimeout(broadcastManifestIfChanged, 200);
-      });
-    } catch (err) {
-      console.warn('fs.watch unavailable, relying on polling:', err);
-    }
-  }
-  setInterval(broadcastManifestIfChanged, 4000);
-
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true, timestamp: new Date().toISOString() });
   });
@@ -423,24 +365,9 @@ async function startServer() {
       return;
     }
 
-    const absPath = path.resolve(WORKSPACE_ROOT, def.relativePath);
-    if (!fs.existsSync(absPath)) {
-      res.status(404).json({ error: 'Arquivo de origem ausente no servidor.' });
-      return;
-    }
-
-    const stats = fs.statSync(absPath);
-    const buffer = fs.readFileSync(absPath);
-    const hash = crypto.createHash('sha256').update(buffer).digest('hex');
-
-    res.json({
-      key: def.key,
-      label: def.label,
-      fileName: def.fileName,
-      hash,
-      size: stats.size,
-      mtimeMs: stats.mtimeMs,
-      contentBase64: buffer.toString('base64'),
+    res.status(404).json({
+      error: 'Base iniciada zerada. Importe uma planilha para carregar os dados.',
+      exists: false,
     });
   });
 
@@ -554,6 +481,24 @@ async function startServer() {
       }
     }
   );
+
+  app.delete('/api/sources/latest/:datasetKey', (req: Request, res: Response) => {
+    const keyParam = String(req.params.datasetKey || '');
+    if (!isAllowedDatasetKey(keyParam)) {
+      res.status(400).json({ error: 'Base operacional inválida.' });
+      return;
+    }
+    try {
+      const targetPath = getRuntimeSnapshotPath(keyParam);
+      if (fs.existsSync(targetPath)) {
+        fs.unlinkSync(targetPath);
+      }
+      res.json({ ok: true, key: keyParam });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Falha ao limpar snapshot no servidor.';
+      res.status(500).json({ error: msg });
+    }
+  });
 
   app.get('/api/sources/stream', (req: Request, res: Response) => {
     res.setHeader('Content-Type', 'text/event-stream');

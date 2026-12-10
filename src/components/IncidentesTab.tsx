@@ -35,6 +35,7 @@ import { exportRowsToCsv } from '../utils/parsers';
 import {
   buildCmEquipeIndex,
   classifyEquipeStatus,
+  createEmptyEquipeStatusCounts,
   DEFAULT_EQUIPE_STATUS_FILTERS,
   type EquipeStatusCategory,
 } from '../utils/equipeStatus';
@@ -132,12 +133,7 @@ export function IncidentesTab({
 
   const equipeStatusCounts = useMemo(() => {
     const selectedUfSet = new Set(ufFilters.map((u) => u.trim().toUpperCase()));
-    const counts: Record<EquipeStatusCategory, number> = {
-      ATIVO: 0,
-      ATESTADO: 0,
-      A_CONTRATAR: 0,
-      NOVA_VAGA: 0,
-    };
+    const counts = createEmptyEquipeStatusCounts();
     for (const eq of equipes) {
       const uf = (eq.uf || '').trim().toUpperCase();
       if (selectedUfSet.size > 0 && uf && !selectedUfSet.has(uf)) continue;
@@ -177,7 +173,7 @@ export function IncidentesTab({
         ativo: b.ativoCount,
         atestado: b.atestadoCount,
         aContratar: b.aContratarCount,
-        novaVaga: b.novaVagaCount,
+        reposicao: b.reposicaoCount,
         personnel: b.selectedPersonnelCount,
         vacancies: b.selectedVacancyCount,
         totalSelected: b.selectedTotalCount,
@@ -1540,7 +1536,7 @@ export function IncidentesTab({
 
                     <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] tabular-nums text-slate-500 dark:text-slate-400">
                       <span>
-                        {r.ativo} atv · {r.atestado} atest · {r.aContratar} contr · {r.novaVaga} nova
+                        {r.ativo} atv · {r.atestado} atest · {r.aContratar} contr · {r.reposicao} repos
                       </span>
                       <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
                         {r.eventsCount} ev.

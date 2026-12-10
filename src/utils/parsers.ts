@@ -257,6 +257,7 @@ function decodeTextBuffer(bytes: Uint8Array): string {
 
 const EXPECTED_TOKEN_GROUPS_BY_KEY: Record<DatasetKey, string[][]> = {
   equipes: [
+    ['FILIAL', 'ID FUNC.', 'FUNCIONARIO', 'DEPARTAMENTO', 'FUNCAO', 'SITUACAO', 'CIDADE ATUACAO', 'CM', 'CTO', 'SEGMENTO', 'OBS. VEICULO'],
     ['ID FUNC.', 'FUNCIONARIO', 'CARGO', 'FUNCAO', 'SITUACAO', 'CIDADE ATUACAO', 'CM', 'MACROAREA', 'FILIAL'],
     ['PROJETO', 'UF', 'ID TEL', 'ATIVIDADE', 'TECNICO'],
   ],
@@ -552,10 +553,11 @@ export function parseDatasetBytes<K extends DatasetKey>(
       if (!row || row.every((c) => !cleanCell(c))) continue;
       const idFunc = getVal(row, 'ID FUNC.', 'ID FUNC', 'ID TEL', 'MATRICULA', 'ID');
       const funcionario = getVal(row, 'FUNCIONARIO', 'TECNICO', 'COLABORADOR', 'NOME');
+      const departamento = getVal(row, 'DEPARTAMENTO');
       const cargo = getVal(row, 'CARGO', 'ATIVIDADE');
       const funcao = getVal(row, 'FUNCAO', 'ATIVIDADE');
       const situacao = getVal(row, 'SITUACAO', 'STATUS');
-      if (!funcionario && !idFunc && !cargo && !funcao && !situacao) continue;
+      if (!funcionario && !idFunc && !cargo && !funcao && !situacao && !departamento) continue;
       if (
         !idFunc &&
         ['TOTAL', 'TOTAL GERAL', 'SUBTOTAL'].includes(normalizeHeader(funcionario))
@@ -564,6 +566,18 @@ export function parseDatasetBytes<K extends DatasetKey>(
       }
 
       const cmVal = getVal(row, 'CM', 'MACROAREA');
+      const cto = getVal(row, 'CTO');
+      const statusVeiculo = colIndex.has('SITUACAO')
+        ? getVal(row, 'STATUS VEICULO', 'STATUS')
+        : getVal(row, 'STATUS VEICULO');
+      const obsVeiculo = getVal(
+        row,
+        'OBS. VEICULO',
+        'OBS VEICULO',
+        'OBS. SUP.',
+        'OBS SUP',
+        'OBSERVACOES'
+      );
       const sap = getVal(row, 'SAP');
       const sgaKitVeicular = getVal(row, 'SGA - KIT DE MITIGACAO VEICULAR');
       const sgaKitCccs = getVal(row, 'SGA - KIT DE MITIGACAO CCC´S', 'SGA - KIT DE MITIGACAO CCCS');
@@ -601,7 +615,11 @@ export function parseDatasetBytes<K extends DatasetKey>(
         veiculoTipoNecessario: getVal(row, 'VEICULO TIPO NECESSARIO'),
         veiculoPlaca: getVal(row, 'VEICULO PLACA'),
         veiculoAno: getVal(row, 'VEICULO ANO'),
-        obsSup: getVal(row, 'OBS. SUP.', 'OBS SUP', 'OBSERVACOES'),
+        obsSup: obsVeiculo,
+        obsVeiculo,
+        statusVeiculo,
+        departamento,
+        cto,
         cartaoGmg: getVal(row, 'CARTAO GMG'),
         gmgPortatil: getVal(row, 'GMG PORTATIL'),
         matrGenesys: getVal(row, 'MATR. GENESYS', 'MATR GENESYS', 'MATRICULA GENESYS'),

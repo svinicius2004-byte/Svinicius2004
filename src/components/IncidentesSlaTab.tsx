@@ -19,6 +19,7 @@ import { exportRowsToCsv, parseBrDateTime } from '../utils/parsers';
 import {
   buildCmEquipeIndex,
   classifyEquipeStatus,
+  createEmptyEquipeStatusCounts,
   DEFAULT_EQUIPE_STATUS_FILTERS,
   normalizeEquipeMatchKey,
   type EquipeStatusCategory,
@@ -662,12 +663,7 @@ export function IncidentesSlaTab({
 
   const equipeStatusCounts = useMemo(() => {
     const selectedUfSet = new Set(ufFilters.map((u) => u.trim().toUpperCase()));
-    const counts: Record<EquipeStatusCategory, number> = {
-      ATIVO: 0,
-      ATESTADO: 0,
-      A_CONTRATAR: 0,
-      NOVA_VAGA: 0,
-    };
+    const counts = createEmptyEquipeStatusCounts();
     for (const eq of equipes) {
       const uf = (eq.uf || '').trim().toUpperCase();
       if (selectedUfSet.size > 0 && uf && !selectedUfSet.has(uf)) continue;
@@ -723,7 +719,7 @@ export function IncidentesSlaTab({
         ativo: number;
         atestado: number;
         aContratar: number;
-        novaVaga: number;
+        reposicao: number;
         personnel: number;
         vacancies: number;
         selectedTotal: number;
@@ -752,7 +748,7 @@ export function IncidentesSlaTab({
           ativo: bucket?.ativoCount || 0,
           atestado: bucket?.atestadoCount || 0,
           aContratar: bucket?.aContratarCount || 0,
-          novaVaga: bucket?.novaVagaCount || 0,
+          reposicao: bucket?.reposicaoCount || 0,
           personnel,
           vacancies,
           selectedTotal,
@@ -786,7 +782,7 @@ export function IncidentesSlaTab({
         ativo: bucket.ativoCount,
         atestado: bucket.atestadoCount,
         aContratar: bucket.aContratarCount,
-        novaVaga: bucket.novaVagaCount,
+        reposicao: bucket.reposicaoCount,
         personnel: bucket.selectedPersonnelCount,
         vacancies: bucket.selectedVacancyCount,
         selectedTotal: bucket.selectedTotalCount,

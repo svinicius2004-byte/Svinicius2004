@@ -19,6 +19,7 @@ export function HorizontalRankedBars({
   selectedLabels,
   onClear,
   emptyText = 'Sem dados disponíveis para os filtros selecionados.',
+  maxListHeightClass,
 }: {
   title: string;
   subtitle?: string;
@@ -30,6 +31,7 @@ export function HorizontalRankedBars({
   selectedLabels?: string[];
   onClear?: () => void;
   emptyText?: string;
+  maxListHeightClass?: string;
 }) {
   const max = Math.max(1, ...items.map((i) => i.value));
   const resolvedTotal = totalValue ?? items.reduce((acc, i) => acc + i.value, 0);
@@ -79,7 +81,13 @@ export function HorizontalRankedBars({
       {items.length === 0 ? (
         <p className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">{emptyText}</p>
       ) : (
-        <div className="space-y-3">
+        <div
+          className={`space-y-3 ${
+            maxListHeightClass
+              ? `${maxListHeightClass} overflow-y-auto px-1.5 py-1 pr-2 [scrollbar-gutter:stable]`
+              : ''
+          }`}
+        >
           {items.map((item) => {
             const pct = Math.max(3, Math.round((item.value / max) * 100));
             const isSelected = activeSet.has(item.label);

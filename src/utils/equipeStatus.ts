@@ -1,6 +1,10 @@
 import type { EquipeRecord } from '../types/operations';
 
-export type EquipeStatusCategory = 'ATIVO' | 'ATESTADO' | 'A_CONTRATAR' | 'NOVA_VAGA';
+export type EquipeStatusCategory =
+  | 'ATIVO'
+  | 'ATESTADO'
+  | 'A_CONTRATAR'
+  | 'REPOSICAO';
 
 export const EQUIPE_STATUS_OPTIONS: {
   value: EquipeStatusCategory;
@@ -11,15 +15,24 @@ export const EQUIPE_STATUS_OPTIONS: {
   { value: 'ATIVO', label: 'Ativo', shortLabel: 'Ativo', isVacancy: false },
   { value: 'ATESTADO', label: 'Atestado', shortLabel: 'Atestado', isVacancy: false },
   { value: 'A_CONTRATAR', label: 'A contratar', shortLabel: 'A contratar', isVacancy: true },
-  { value: 'NOVA_VAGA', label: 'Nova vaga', shortLabel: 'Nova vaga', isVacancy: true },
+  { value: 'REPOSICAO', label: 'Reposição', shortLabel: 'Reposição', isVacancy: true },
 ];
 
 export const DEFAULT_EQUIPE_STATUS_FILTERS: EquipeStatusCategory[] = [
   'ATIVO',
   'ATESTADO',
   'A_CONTRATAR',
-  'NOVA_VAGA',
+  'REPOSICAO',
 ];
+
+export function createEmptyEquipeStatusCounts(): Record<EquipeStatusCategory, number> {
+  return {
+    ATIVO: 0,
+    ATESTADO: 0,
+    A_CONTRATAR: 0,
+    REPOSICAO: 0,
+  };
+}
 
 export function normalizeEquipeMatchKey(raw: string | undefined): string {
   return (raw || '')
@@ -43,25 +56,27 @@ export function classifyEquipeStatus(
   const idFunc = normalizeEquipeMatchKey(row.idFunc || row.idTel);
   const func = normalizeEquipeMatchKey(row.funcionario || row.tecnico);
   const sit = normalizeEquipeMatchKey(row.situacao);
-  const obs = normalizeEquipeMatchKey(row.obsSup || row.observacoes);
+  const obs = normalizeEquipeMatchKey(row.obsVeiculo || row.obsSup || row.observacoes);
   const fields = `${idFunc} ${func} ${sit}`;
   const allFields = `${fields} ${obs}`;
 
   if (
-    allFields.includes('NOVA VAGA') ||
-    allFields.includes('NOVO QUADRO') ||
-    allFields.includes('AUMENTO DE QUADRO') ||
-    allFields.includes('EXPANSAO')
+    sit.includes('REPOSIC') ||
+    func.includes('REPOSIC') ||
+    fields.includes('VAGA REPOSIC')
   ) {
-    return 'NOVA_VAGA';
+    return 'REPOSICAO';
   }
 
   if (
     fields.includes('CONTRATAR') ||
+    fields.includes('NOVA POSICAO') ||
     fields.includes('VAGA') ||
     fields.includes('REPOR') ||
-    fields.includes('REPOSIC') ||
-    fields.includes('EM ABERTO')
+    fields.includes('EM ABERTO') ||
+    allFields.includes('NOVO QUADRO') ||
+    allFields.includes('AUMENTO DE QUADRO') ||
+    allFields.includes('EXPANSAO')
   ) {
     return 'A_CONTRATAR';
   }
@@ -100,7 +115,7 @@ export interface CmEquipeBucket {
   ativoCount: number;
   atestadoCount: number;
   aContratarCount: number;
-  novaVagaCount: number;
+  reposicaoCount: number;
   // Counts strictly matching selectedStatuses
   selectedPersonnelCount: number;
   selectedVacancyCount: number;
@@ -145,7 +160,7 @@ export function buildCmEquipeIndex(
         ativoCount: 0,
         atestadoCount: 0,
         aContratarCount: 0,
-        novaVagaCount: 0,
+        reposicaoCount: 0,
         selectedPersonnelCount: 0,
         selectedVacancyCount: 0,
         selectedTotalCount: 0,
@@ -162,10 +177,10 @@ export function buildCmEquipeIndex(
     if (category === 'ATIVO') bucket.ativoCount += 1;
     else if (category === 'ATESTADO') bucket.atestadoCount += 1;
     else if (category === 'A_CONTRATAR') bucket.aContratarCount += 1;
-    else if (category === 'NOVA_VAGA') bucket.novaVagaCount += 1;
+    else if (category === 'REPOSICAO') bucket.reposicaoCount += 1;
 
     if (statusSet.has(category)) {
-      if (category === 'A_CONTRATAR' || category === 'NOVA_VAGA') {
+      if (category === 'A_CONTRATAR' || category === 'REPOSICAO') {
         bucket.selectedVacancyCount += 1;
       } else {
         bucket.selectedPersonnelCount += 1;

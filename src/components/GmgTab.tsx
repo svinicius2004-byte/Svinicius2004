@@ -6,6 +6,8 @@ import {
   Calendar,
   CalendarClock,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   CloudUpload,
   Cpu,
   Download,
@@ -216,6 +218,8 @@ export function GmgTab({
   const [batteryModelFilters, setBatteryModelFilters] = useState<string[]>([]);
   const [selectedBatteryMonth, setSelectedBatteryMonth] = useState<string>('ALL');
   const [nearDeadlineOnly, setNearDeadlineOnly] = useState<boolean>(false);
+  const [alertExpanded, setAlertExpanded] = useState<boolean>(true);
+  const [alertDismissed, setAlertDismissed] = useState<boolean>(false);
 
   const [editing, setEditing] = useState<{ index: number; draft: GmgRecord } | null>(null);
   const [saving, setSaving] = useState(false);
@@ -426,16 +430,44 @@ export function GmgTab({
     };
   }, [filteredWithIndex]);
 
-  // Global alert count across all GMG rows for tab badge
-  const globalBatteryAlertCount = useMemo(
-    () =>
-      enrichedRows.filter(
-        ({ battery }) =>
-          battery.stage !== 'SUBSTITUIDA' &&
-          (battery.validity === 'VENCIDO' || battery.validity === 'A_VENCER')
-      ).length,
-    [enrichedRows]
-  );
+  // In-screen battery alert summary across all active (non-replaced) GMG rows
+  const batteryAlertSummary = useMemo(() => {
+    const sortUrgency = (
+      a: (typeof enrichedRows)[number],
+      b: (typeof enrichedRows)[number]
+    ) => {
+      const da = a.battery.daysToDeadline ?? Number.MAX_SAFE_INTEGER;
+      const db = b.battery.daysToDeadline ?? Number.MAX_SAFE_INTEGER;
+      if (da !== db) return da - db;
+      return (a.row.site || '').localeCompare(b.row.site || '', 'pt-BR');
+    };
+
+    const vencidos = enrichedRows
+      .filter(({ battery }) => battery.stage !== 'SUBSTITUIDA' && battery.validity === 'VENCIDO')
+      .sort(sortUrgency);
+
+    const aVencer = enrichedRows
+      .filter(({ battery }) => battery.stage !== 'SUBSTITUIDA' && battery.validity === 'A_VENCER')
+      .sort(sortUrgency);
+
+    const vencidosUnits = vencidos.reduce((sum, item) => sum + item.battery.qty, 0);
+    const aVencerUnits = aVencer.reduce((sum, item) => sum + item.battery.qty, 0);
+    const semScOsVencidos = vencidos.filter((i) => i.battery.stage === 'PENDENTE').length;
+    const semScOsAVencer = aVencer.filter((i) => i.battery.stage === 'PENDENTE').length;
+
+    return {
+      vencidos,
+      aVencer,
+      vencidosUnits,
+      aVencerUnits,
+      semScOsVencidos,
+      semScOsAVencer,
+      semScOsTotal: semScOsVencidos + semScOsAVencer,
+      total: vencidos.length + aVencer.length,
+    };
+  }, [enrichedRows]);
+
+  const globalBatteryAlertCount = batteryAlertSummary.total;
 
   // Monthly grouping for Baterias de Partida view
   const monthlySchedule = useMemo(() => {
@@ -760,6 +792,322 @@ export function GmgTab({
           </button>
         </div>
       </div>
+
+      {/* In-Screen Starter Battery Alert (Vencidos & A Vencer) */}
+      {hasBatteryColumns && batteryAlertSummary.total > 0 && (
+        alertDismissed ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/50 px-4 py-2 text-xs dark:border-amber-900/60 dark:bg-amber-950/20">
+            <div className="flex items-center gap-2 text-slate-700 dark:text-slate-200">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span className="font-medium">
+                Alerta de Baterias de Partida oculto ·{' '}
+                <span className="font-mono tabular-nums text-red-700 dark:text-red-300">
+                  {batteryAlertSummary.vencidos.length} vencidas
+                </span>{' '}
+                ·{' '}
+                <span className="font-mono tabular-nums text-amber-700 dark:text-amber-300">
+                  {batteryAlertSummary.aVencer.length} a vencer
+                </span>
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setAlertDismissed(false);
+                setAlertExpanded(true);
+              }}
+              className="whitespace-nowrap font-medium text-blue-600 hover:underline dark:text-blue-400"
+            >
+              Reexibir alerta em tela
+            </button>
+          </div>
+        ) : (
+          <section
+            aria-label="Alerta em tela de Baterias de Partida Vencidas e A Vencer"
+            className={`rounded-lg border ${
+              batteryAlertSummary.vencidos.length > 0
+                ? 'border-red-200 bg-red-50/40 dark:border-red-900/60 dark:bg-red-950/20'
+                : 'border-amber-200 bg-amber-50/40 dark:border-amber-900/60 dark:bg-amber-950/20'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+              <div className="flex min-w-0 items-start gap-2.5">
+                <AlertTriangle
+                  className={`mt-0.5 h-4 w-4 shrink-0 ${
+                    batteryAlertSummary.vencidos.length > 0
+                      ? 'text-red-600 dark:text-red-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                />
+                <div className="min-w-0">
+                  <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Alerta de Baterias de Partida · Vencidas e A Vencer
+                  </h2>
+                  <p className="mt-0.5 text-xs tabular-nums text-slate-600 dark:text-slate-300">
+                    <span className="font-semibold text-red-700 dark:text-red-300">
+                      {batteryAlertSummary.vencidos.length}{' '}
+                      {batteryAlertSummary.vencidos.length === 1 ? 'site vencido' : 'sites vencidos'}
+                    </span>{' '}
+                    ({batteryAlertSummary.vencidosUnits} bat.) ·{' '}
+                    <span className="font-semibold text-amber-700 dark:text-amber-300">
+                      {batteryAlertSummary.aVencer.length}{' '}
+                      {batteryAlertSummary.aVencer.length === 1 ? 'site a vencer' : 'sites a vencer'}
+                    </span>{' '}
+                    ({batteryAlertSummary.aVencerUnits} bat.)
+                    {batteryAlertSummary.semScOsTotal > 0 && (
+                      <> · {batteryAlertSummary.semScOsTotal} sem SC/OS registrada</>
+                    )}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {batteryAlertSummary.vencidos.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSubView('batteries');
+                      setBatteryValidityFilters(['VENCIDO']);
+                      setNearDeadlineOnly(false);
+                      setSelectedBatteryMonth('ALL');
+                    }}
+                    className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                      subView === 'batteries' &&
+                      batteryValidityFilters.length === 1 &&
+                      batteryValidityFilters[0] === 'VENCIDO'
+                        ? 'border-red-600 bg-red-600 text-white dark:border-red-500 dark:bg-red-600'
+                        : 'border-red-200 bg-white text-red-700 hover:bg-red-50 dark:border-red-900/70 dark:bg-slate-900 dark:text-red-300 dark:hover:bg-red-950/40'
+                    }`}
+                  >
+                    Filtrar Vencidos
+                    <span className="font-mono tabular-nums">
+                      ({batteryAlertSummary.vencidos.length})
+                    </span>
+                  </button>
+                )}
+
+                {batteryAlertSummary.aVencer.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSubView('batteries');
+                      setBatteryValidityFilters(['A_VENCER']);
+                      setNearDeadlineOnly(false);
+                      setSelectedBatteryMonth('ALL');
+                    }}
+                    className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                      subView === 'batteries' &&
+                      batteryValidityFilters.length === 1 &&
+                      batteryValidityFilters[0] === 'A_VENCER'
+                        ? 'border-amber-600 bg-amber-600 text-white dark:border-amber-500 dark:bg-amber-600'
+                        : 'border-amber-200 bg-white text-amber-700 hover:bg-amber-50 dark:border-amber-900/70 dark:bg-slate-900 dark:text-amber-300 dark:hover:bg-amber-950/40'
+                    }`}
+                  >
+                    Filtrar A Vencer
+                    <span className="font-mono tabular-nums">
+                      ({batteryAlertSummary.aVencer.length})
+                    </span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSubView('batteries');
+                    setBatteryValidityFilters(['VENCIDO', 'A_VENCER']);
+                    setNearDeadlineOnly(false);
+                    setSelectedBatteryMonth('ALL');
+                  }}
+                  className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                    subView === 'batteries' &&
+                    batteryValidityFilters.length === 2 &&
+                    batteryValidityFilters.includes('VENCIDO') &&
+                    batteryValidityFilters.includes('A_VENCER')
+                      ? 'border-slate-900 bg-slate-900 text-white dark:border-slate-200 dark:bg-slate-100 dark:text-slate-900'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  Ver Cronograma
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setAlertExpanded((prev) => !prev)}
+                  className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  {alertExpanded ? (
+                    <>
+                      <ChevronUp className="h-3.5 w-3.5" />
+                      Recolher
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="h-3.5 w-3.5" />
+                      Listar sites
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setAlertDismissed(true)}
+                  title="Ocultar alerta nesta sessão"
+                  aria-label="Ocultar alerta"
+                  className="rounded-md p-1 text-slate-500 hover:bg-white/80 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {alertExpanded && (
+              <div className="grid grid-cols-1 divide-y divide-slate-200/80 border-t border-slate-200/80 bg-white/85 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900/80 lg:grid-cols-2 lg:divide-x lg:divide-y-0">
+                {/* Vencidos List */}
+                <div className="p-3.5">
+                  <div className="mb-2 flex items-center justify-between text-[11px] font-semibold uppercase tracking-[0.06em] text-red-700 dark:text-red-300">
+                    <span>Vencidos · Prioridade Imediata</span>
+                    <span className="font-mono tabular-nums">
+                      {batteryAlertSummary.vencidos.length} sites ·{' '}
+                      {batteryAlertSummary.semScOsVencidos} sem SC/OS
+                    </span>
+                  </div>
+                  {batteryAlertSummary.vencidos.length === 0 ? (
+                    <p className="py-3 text-xs text-slate-500 dark:text-slate-400">
+                      Nenhuma bateria vencida em aberto.
+                    </p>
+                  ) : (
+                    <div className="max-h-52 divide-y divide-slate-100 overflow-y-auto pr-1 dark:divide-slate-800/80">
+                      {batteryAlertSummary.vencidos.map(({ row, index, battery }) => {
+                        const cmName = getCmLabel(row) || 'Sem CM';
+                        const scOs =
+                          row.osSubstituicao || row.numOs
+                            ? `OS ${row.osSubstituicao || row.numOs}`
+                            : row.solicitacaoCompra
+                              ? `SC ${row.solicitacaoCompra}`
+                              : 'Sem SC/OS';
+                        return (
+                          <button
+                            key={row.id}
+                            type="button"
+                            onClick={() => openEditor(index, row)}
+                            className="flex w-full items-center justify-between gap-3 py-2 text-left transition-colors hover:bg-red-50/60 dark:hover:bg-red-950/30"
+                          >
+                            <div className="min-w-0">
+                              <div className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                {row.site || '—'}{' '}
+                                <span className="font-mono font-normal text-slate-500 dark:text-slate-400">
+                                  · {row.cod}
+                                </span>
+                              </div>
+                              <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                                {row.cmSigla ? `${row.cmSigla} (${cmName})` : cmName} ·{' '}
+                                {row.municipio || '—'} · {row.modeloBateria || 'Bat. Partida'} (
+                                {battery.qty} un.)
+                              </div>
+                            </div>
+                            <div className="shrink-0 text-right font-mono text-[11px] tabular-nums">
+                              <div className="font-semibold text-red-600 dark:text-red-400">
+                                {battery.daysToDeadline !== null
+                                  ? battery.daysToDeadline < 0
+                                    ? `Vencido há ${Math.abs(battery.daysToDeadline)}d`
+                                    : battery.daysToDeadline === 0
+                                      ? 'Vence hoje'
+                                      : `${battery.targetDateStr}`
+                                  : battery.targetDateStr || 'Vencido'}
+                              </div>
+                              <div
+                                className={
+                                  battery.stage === 'PENDENTE'
+                                    ? 'text-red-700 dark:text-red-300'
+                                    : 'text-slate-500 dark:text-slate-400'
+                                }
+                              >
+                                {battery.targetDateStr ? `${battery.targetDateStr} · ` : ''}
+                                {scOs}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* A Vencer List */}
+                <div className="p-3.5">
+                  <div className="mb-2 flex items-center justify-between text-[11px] font-semibold uppercase tracking-[0.06em] text-amber-700 dark:text-amber-300">
+                    <span>A Vencer · Troca Programada</span>
+                    <span className="font-mono tabular-nums">
+                      {batteryAlertSummary.aVencer.length} sites ·{' '}
+                      {batteryAlertSummary.semScOsAVencer} sem SC/OS
+                    </span>
+                  </div>
+                  {batteryAlertSummary.aVencer.length === 0 ? (
+                    <p className="py-3 text-xs text-slate-500 dark:text-slate-400">
+                      Nenhuma bateria classificada como a vencer.
+                    </p>
+                  ) : (
+                    <div className="max-h-52 divide-y divide-slate-100 overflow-y-auto pr-1 dark:divide-slate-800/80">
+                      {batteryAlertSummary.aVencer.map(({ row, index, battery }) => {
+                        const cmName = getCmLabel(row) || 'Sem CM';
+                        const scOs =
+                          row.osSubstituicao || row.numOs
+                            ? `OS ${row.osSubstituicao || row.numOs}`
+                            : row.solicitacaoCompra
+                              ? `SC ${row.solicitacaoCompra}`
+                              : 'Sem SC/OS';
+                        return (
+                          <button
+                            key={row.id}
+                            type="button"
+                            onClick={() => openEditor(index, row)}
+                            className="flex w-full items-center justify-between gap-3 py-2 text-left transition-colors hover:bg-amber-50/60 dark:hover:bg-amber-950/30"
+                          >
+                            <div className="min-w-0">
+                              <div className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                {row.site || '—'}{' '}
+                                <span className="font-mono font-normal text-slate-500 dark:text-slate-400">
+                                  · {row.cod}
+                                </span>
+                              </div>
+                              <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                                {row.cmSigla ? `${row.cmSigla} (${cmName})` : cmName} ·{' '}
+                                {row.municipio || '—'} · {row.modeloBateria || 'Bat. Partida'} (
+                                {battery.qty} un.)
+                              </div>
+                            </div>
+                            <div className="shrink-0 text-right font-mono text-[11px] tabular-nums">
+                              <div className="font-semibold text-amber-700 dark:text-amber-300">
+                                {battery.daysToDeadline !== null
+                                  ? battery.daysToDeadline < 0
+                                    ? `Limite há ${Math.abs(battery.daysToDeadline)}d`
+                                    : battery.daysToDeadline === 0
+                                      ? 'Vence hoje'
+                                      : `Faltam ${battery.daysToDeadline}d`
+                                  : 'A vencer'}
+                              </div>
+                              <div
+                                className={
+                                  battery.stage === 'PENDENTE'
+                                    ? 'text-amber-700 dark:text-amber-300'
+                                    : 'text-slate-500 dark:text-slate-400'
+                                }
+                              >
+                                {battery.targetDateStr ? `${battery.targetDateStr} · ` : ''}
+                                {scOs}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </section>
+        )
+      )}
 
       {subView === 'fleet' ? (
         <>
