@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -207,6 +207,7 @@ export function GmgTab({
   const [subView, setSubView] = useState<GmgSubView>('fleet');
   const [search, setSearch] = useState('');
   const [funcFilters, setFuncFilters] = useState<string[]>([]);
+  const [rawStatusGmgFilters, setRawStatusGmgFilters] = useState<string[]>([]);
   const [alarmFilters, setAlarmFilters] = useState<string[]>([]);
   const [tipoFilters, setTipoFilters] = useState<string[]>([]);
   const [ufFilters, setUfFilters] = useState<string[]>([]);
@@ -281,14 +282,23 @@ export function GmgTab({
     [rows, todayMidnightMs]
   );
 
-  const filteredWithIndex = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return enrichedRows.filter(({ row, battery }) => {
+  const matchesGmgFilters = useCallback(
+    (
+      { row, battery }: (typeof enrichedRows)[number],
+      omit?: 'rawStatus' | 'cm'
+    ) => {
+      const q = search.trim().toLowerCase();
       if (
         funcFilters.length > 0 &&
         !funcFilters.includes(classifyFuncStatus(getStatusGmg(row)))
       ) {
         return false;
+      }
+      if (omit !== 'rawStatus' && rawStatusGmgFilters.length > 0) {
+        const rawStatus = getStatusGmg(row) || 'Sem status';
+        if (!rawStatusGmgFilters.includes(rawStatus)) {
+          return false;
+        }
       }
       if (
         alarmFilters.length > 0 &&
@@ -302,7 +312,9 @@ export function GmgTab({
       const rowUf = row.ufTel || row.uf;
       const rowCm = getCmLabel(row) || 'Sem CM';
       if (ufFilters.length > 0 && !ufFilters.includes(rowUf)) return false;
-      if (cmFilters.length > 0 && !cmFilters.includes(rowCm)) return false;
+      if (omit !== 'cm' && cmFilters.length > 0 && !cmFilters.includes(rowCm)) {
+        return false;
+      }
 
       if (
         batteryValidityFilters.length > 0 &&
@@ -347,20 +359,26 @@ export function GmgTab({
         row.numOs.toLowerCase().includes(q) ||
         getObsLabel(row).toLowerCase().includes(q)
       );
-    });
-  }, [
-    enrichedRows,
-    search,
-    funcFilters,
-    alarmFilters,
-    tipoFilters,
-    ufFilters,
-    cmFilters,
-    batteryValidityFilters,
-    batteryStageFilters,
-    batteryModelFilters,
-    nearDeadlineOnly,
-  ]);
+    },
+    [
+      search,
+      funcFilters,
+      rawStatusGmgFilters,
+      alarmFilters,
+      tipoFilters,
+      ufFilters,
+      cmFilters,
+      batteryValidityFilters,
+      batteryStageFilters,
+      batteryModelFilters,
+      nearDeadlineOnly,
+    ]
+  );
+
+  const filteredWithIndex = useMemo(
+    () => enrichedRows.filter((entry) => matchesGmgFilters(entry)),
+    [enrichedRows, matchesGmgFilters]
+  );
 
   const metrics = useMemo(() => {
     const total = filteredWithIndex.length;
@@ -542,43 +560,56 @@ export function GmgTab({
     });
   }, [filteredWithIndex, selectedBatteryMonth]);
 
-  const statusFuncChart = useMemo(() => {
+  const statusFuncChartData = useMemo(() => {
     const map = new Map<string, number>();
-    filteredWithIndex.forEach(({ row }) => {
-      const label = getStatusGmg(row) || 'Sem status';
+    let total = 0;
+    enrichedRows.forEach((entry) => {
+      if (!matchesGmgFilters(entry, 'rawStatus')) return;
+      const label = getStatusGmg(entry.row) || 'Sem status';
       map.set(label, (map.get(label) || 0) + 1);
+      total += 1;
     });
-    return Array.from(map.entries())
-      .map(([label, value]) => {
-        const cls = classifyFuncStatus(label);
-        return {
-          label,
-          value,
-          colorClass:
-            cls === 'OK'
-              ? 'bg-emerald-600'
-              : cls === 'NOK'
-                ? 'bg-red-600'
-                : 'bg-amber-500',
-        };
-      })
-      .sort((a, b) => b.value - a.value);
-  }, [filteredWithIndex]);
+    return {
+      total,
+      items: Array.from(map.entries())
+        .map(([label, value]) => {
+          const cls = classifyFuncStatus(label);
+          return {
+            label,
+            value,
+            colorClass:
+              cls === 'OK'
+                ? 'bg-emerald-600'
+                : cls === 'NOK'
+                  ? 'bg-red-600'
+                  : 'bg-amber-500',
+          };
+        })
+        .sort((a, b) => b.value - a.value),
+    };
+  }, [enrichedRows, matchesGmgFilters]);
 
-  const cmBreakdownChart = useMemo(() => {
+  const cmBreakdownChartData = useMemo(() => {
     const map = new Map<string, number>();
-    filteredWithIndex.forEach(({ row }) => {
-      const label = getCmLabel(row) || 'Sem CM';
+    let total = 0;
+    enrichedRows.forEach((entry) => {
+      if (!matchesGmgFilters(entry, 'cm')) return;
+      const label = getCmLabel(entry.row) || 'Sem CM';
       map.set(label, (map.get(label) || 0) + 1);
+      total += 1;
     });
-    return Array.from(map.entries())
-      .map(([label, value]) => ({ label, value }))
-      .sort((a, b) => b.value - a.value)
-      .slice(0, 12);
-  }, [filteredWithIndex]);
+    return {
+      total,
+      items: Array.from(map.entries())
+        .map(([label, value]) => ({ label, value }))
+        .sort((a, b) => b.value - a.value)
+        .slice(0, 12),
+    };
+  }, [enrichedRows, matchesGmgFilters]);
 
   const hasAnyFilters =
     funcFilters.length > 0 ||
+    rawStatusGmgFilters.length > 0 ||
     alarmFilters.length > 0 ||
     tipoFilters.length > 0 ||
     ufFilters.length > 0 ||
@@ -592,6 +623,7 @@ export function GmgTab({
 
   const clearAllGmgFilters = () => {
     setFuncFilters([]);
+    setRawStatusGmgFilters([]);
     setAlarmFilters([]);
     setTipoFilters([]);
     setUfFilters([]);
@@ -1190,15 +1222,21 @@ export function GmgTab({
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
             <HorizontalRankedBars
               title="Status do GMG"
-              subtitle="Situação operacional cadastrada na base"
-              items={statusFuncChart}
-              totalValue={filteredWithIndex.length}
+              subtitle="Clique em um ou mais status para filtrar os geradores"
+              items={statusFuncChartData.items}
+              totalValue={statusFuncChartData.total}
+              selectedLabels={rawStatusGmgFilters}
+              onSelect={(label) =>
+                setRawStatusGmgFilters((prev) => toggleItem(prev, label))
+              }
+              onClear={() => setRawStatusGmgFilters([])}
+              maxListHeightClass="max-h-[280px]"
             />
             <HorizontalRankedBars
               title="GMGs por Centro de Manutenção (CM)"
               subtitle="Clique em um ou mais CMs para filtrar os geradores"
-              items={cmBreakdownChart}
-              totalValue={filteredWithIndex.length}
+              items={cmBreakdownChartData.items}
+              totalValue={cmBreakdownChartData.total}
               selectedLabels={cmFilters}
               onSelect={(label) => setCmFilters((prev) => toggleItem(prev, label))}
               onClear={() => setCmFilters([])}
