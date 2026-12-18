@@ -12,6 +12,9 @@ import {
   Cpu,
   Download,
   Edit3,
+  FileSpreadsheet,
+  Maximize2,
+  Minimize2,
   Search,
   X,
   Zap,
@@ -22,7 +25,7 @@ import type {
   FailureAnalysisResult,
   GmgRecord,
 } from '../types/operations';
-import { exportRowsToCsv, parseBrDateTime } from '../utils/parsers';
+import { exportRowsToCsv, exportRowsToExcel, parseBrDateTime } from '../utils/parsers';
 import { HorizontalRankedBars } from './AnalyticsCharts';
 import { FailureAnalysisResultPanel } from './FailureAnalysisResultPanel';
 import { MultiSelectFilter } from './MultiSelectFilter';
@@ -220,6 +223,7 @@ export function GmgTab({
   const [selectedBatteryMonth, setSelectedBatteryMonth] = useState<string>('ALL');
   const [nearDeadlineOnly, setNearDeadlineOnly] = useState<boolean>(false);
   const [alertExpanded, setAlertExpanded] = useState<boolean>(true);
+  const [alertShowAll, setAlertShowAll] = useState<boolean>(false);
   const [alertDismissed, setAlertDismissed] = useState<boolean>(false);
 
   const [editing, setEditing] = useState<{ index: number; draft: GmgRecord } | null>(null);
@@ -719,39 +723,57 @@ export function GmgTab({
     setAiError(null);
   };
 
+  const buildGmgExportRows = (targetRows: typeof filteredWithIndex) =>
+    targetRows.map(({ row, battery }) => ({
+      COD: row.cod,
+      TIPO: row.tipo,
+      UF: row.ufTel || row.uf,
+      Site: row.site,
+      SIGLA: row.sigla,
+      'CM SIGLA': row.cmSigla || '',
+      CM: getCmLabel(row),
+      'Município': row.municipio,
+      'Endereço': row.endereco,
+      Ativo: row.ativo || '',
+      'Denominação Ativo': row.denominacaoAtivo || '',
+      'STATUS GMG': getStatusGmg(row),
+      'Capacidade Nominal GMG (KVA)': row.kva,
+      'Data Instalação Bateria de Partida': row.dataInstalacaoBateria || '',
+      'MODELO BATERIA': row.modeloBateria || '',
+      'Capacidade Bateria (Ah)': row.capacidadeBateria || '',
+      'Tensão Banco Baterias (V)': row.tensaoBateria || '',
+      'Data Fabricação Bateria': row.dataFabricacaoBateria || '',
+      'Prazo de validade': row.prazoValidadeBateria || formatBatteryValidityLabel(battery.validity),
+      'Dias até Limite': battery.daysToDeadline !== null ? battery.daysToDeadline : '',
+      'Qtde de Baterias': row.qtdeBaterias || '',
+      'Solicitação de compra': row.solicitacaoCompra || '',
+      'Previsão de Troca': row.previsaoTroca || '',
+      'NOVA PREVISÃO': row.novaPrevisaoTroca || '',
+      'Mês Previsão': battery.monthKey === 'SEM_PREVISAO' ? '' : battery.monthKey,
+      'OS DA SUBSTITUIÇÃO': row.osSubstituicao || row.numOs || '',
+      'DATA DA TROCA': row.dataTroca || '',
+      'Observação': getObsLabel(row),
+    }));
+
   const exportFullGmgCsv = (targetRows: typeof filteredWithIndex, fileName: string) => {
-    exportRowsToCsv(
-      fileName,
-      targetRows.map(({ row, battery }) => ({
-        COD: row.cod,
-        TIPO: row.tipo,
-        UF: row.ufTel || row.uf,
-        Site: row.site,
-        SIGLA: row.sigla,
-        'CM SIGLA': row.cmSigla || '',
-        CM: getCmLabel(row),
-        'Município': row.municipio,
-        'Endereço': row.endereco,
-        Ativo: row.ativo || '',
-        'Denominação Ativo': row.denominacaoAtivo || '',
-        'STATUS GMG': getStatusGmg(row),
-        'Capacidade Nominal GMG (KVA)': row.kva,
-        'Data Instalação Bateria de Partida': row.dataInstalacaoBateria || '',
-        'MODELO BATERIA': row.modeloBateria || '',
-        'Capacidade Bateria (Ah)': row.capacidadeBateria || '',
-        'Tensão Banco Baterias (V)': row.tensaoBateria || '',
-        'Data Fabricação Bateria': row.dataFabricacaoBateria || '',
-        'Prazo de validade': row.prazoValidadeBateria || formatBatteryValidityLabel(battery.validity),
-        'Qtde de Baterias': row.qtdeBaterias || '',
-        'Solicitação de compra': row.solicitacaoCompra || '',
-        'Previsão de Troca': row.previsaoTroca || '',
-        'NOVA PREVISÃO': row.novaPrevisaoTroca || '',
-        'Mês Previsão': battery.monthKey === 'SEM_PREVISAO' ? '' : battery.monthKey,
-        'OS DA SUBSTITUIÇÃO': row.osSubstituicao || row.numOs || '',
-        'DATA DA TROCA': row.dataTroca || '',
-        'Observação': getObsLabel(row),
-      }))
-    );
+    exportRowsToCsv(fileName, buildGmgExportRows(targetRows));
+  };
+
+  const exportFullGmgExcel = (
+    targetRows: typeof filteredWithIndex,
+    fileName: string,
+    sheetName: string
+  ) => {
+    exportRowsToExcel(fileName, [{ name: sheetName, rows: buildGmgExportRows(targetRows) }]);
+  };
+
+  const exportBatteryAlertExcel = () => {
+    const allAlerts = [...batteryAlertSummary.vencidos, ...batteryAlertSummary.aVencer];
+    exportRowsToExcel('alerta-baterias-partida-gmgs.xlsx', [
+      { name: 'Todos Alertas', rows: buildGmgExportRows(allAlerts) },
+      { name: 'Vencidos', rows: buildGmgExportRows(batteryAlertSummary.vencidos) },
+      { name: 'A Vencer', rows: buildGmgExportRows(batteryAlertSummary.aVencer) },
+    ]);
   };
 
   return (
@@ -806,6 +828,23 @@ export function GmgTab({
               }}
             />
           </label>
+
+          <button
+            type="button"
+            onClick={() =>
+              exportFullGmgExcel(
+                subView === 'batteries' ? monthlyBatteryRows : filteredWithIndex,
+                subView === 'batteries'
+                  ? 'gmgs-baterias-vencimento-mensal.xlsx'
+                  : 'gmgs-vco-export.xlsx',
+                subView === 'batteries' ? 'Baterias Partida' : 'GMGs'
+              )
+            }
+            className="inline-flex items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 dark:border-emerald-900/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-900/50"
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5" />
+            Exportar Excel
+          </button>
 
           <button
             type="button"
@@ -964,6 +1003,41 @@ export function GmgTab({
 
                 <button
                   type="button"
+                  onClick={exportBatteryAlertExcel}
+                  className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-emerald-200 bg-white px-2.5 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-50 dark:border-emerald-900/70 dark:bg-slate-900 dark:text-emerald-300 dark:hover:bg-emerald-950/40"
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                  Exportar Excel
+                </button>
+
+                {alertExpanded &&
+                  (batteryAlertSummary.vencidos.length > 4 ||
+                    batteryAlertSummary.aVencer.length > 4) && (
+                    <button
+                      type="button"
+                      onClick={() => setAlertShowAll((prev) => !prev)}
+                      className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                        alertShowAll
+                          ? 'border-blue-600 bg-blue-600 text-white dark:border-blue-500 dark:bg-blue-600'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {alertShowAll ? (
+                        <>
+                          <Minimize2 className="h-3.5 w-3.5" />
+                          Compactar
+                        </>
+                      ) : (
+                        <>
+                          <Maximize2 className="h-3.5 w-3.5" />
+                          Mostrar todos
+                        </>
+                      )}
+                    </button>
+                  )}
+
+                <button
+                  type="button"
                   onClick={() => setAlertExpanded((prev) => !prev)}
                   className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
                 >
@@ -999,7 +1073,8 @@ export function GmgTab({
                   <div className="mb-2 flex items-center justify-between text-[11px] font-semibold uppercase tracking-[0.06em] text-red-700 dark:text-red-300">
                     <span>Vencidos · Prioridade Imediata</span>
                     <span className="font-mono tabular-nums">
-                      {batteryAlertSummary.vencidos.length} sites ·{' '}
+                      {batteryAlertSummary.vencidos.length}{' '}
+                      {batteryAlertSummary.vencidos.length === 1 ? 'site' : 'sites'} ·{' '}
                       {batteryAlertSummary.semScOsVencidos} sem SC/OS
                     </span>
                   </div>
@@ -1008,7 +1083,11 @@ export function GmgTab({
                       Nenhuma bateria vencida em aberto.
                     </p>
                   ) : (
-                    <div className="max-h-52 divide-y divide-slate-100 overflow-y-auto pr-1 dark:divide-slate-800/80">
+                    <div
+                      className={`divide-y divide-slate-100 pr-1 dark:divide-slate-800/80 ${
+                        alertShowAll ? '' : 'max-h-52 overflow-y-auto'
+                      }`}
+                    >
                       {batteryAlertSummary.vencidos.map(({ row, index, battery }) => {
                         const cmName = getCmLabel(row) || 'Sem CM';
                         const scOs =
@@ -1063,6 +1142,15 @@ export function GmgTab({
                       })}
                     </div>
                   )}
+                  {!alertShowAll && batteryAlertSummary.vencidos.length > 4 && (
+                    <button
+                      type="button"
+                      onClick={() => setAlertShowAll(true)}
+                      className="mt-2 w-full rounded-md border border-dashed border-red-200 py-1.5 text-center text-[11px] font-medium text-red-700 transition-colors hover:bg-red-50/70 dark:border-red-900/70 dark:text-red-300 dark:hover:bg-red-950/30"
+                    >
+                      Mostrar todos os {batteryAlertSummary.vencidos.length} sites vencidos
+                    </button>
+                  )}
                 </div>
 
                 {/* A Vencer List */}
@@ -1070,7 +1158,8 @@ export function GmgTab({
                   <div className="mb-2 flex items-center justify-between text-[11px] font-semibold uppercase tracking-[0.06em] text-amber-700 dark:text-amber-300">
                     <span>A Vencer · Troca Programada</span>
                     <span className="font-mono tabular-nums">
-                      {batteryAlertSummary.aVencer.length} sites ·{' '}
+                      {batteryAlertSummary.aVencer.length}{' '}
+                      {batteryAlertSummary.aVencer.length === 1 ? 'site' : 'sites'} ·{' '}
                       {batteryAlertSummary.semScOsAVencer} sem SC/OS
                     </span>
                   </div>
@@ -1079,7 +1168,11 @@ export function GmgTab({
                       Nenhuma bateria classificada como a vencer.
                     </p>
                   ) : (
-                    <div className="max-h-52 divide-y divide-slate-100 overflow-y-auto pr-1 dark:divide-slate-800/80">
+                    <div
+                      className={`divide-y divide-slate-100 pr-1 dark:divide-slate-800/80 ${
+                        alertShowAll ? '' : 'max-h-52 overflow-y-auto'
+                      }`}
+                    >
                       {batteryAlertSummary.aVencer.map(({ row, index, battery }) => {
                         const cmName = getCmLabel(row) || 'Sem CM';
                         const scOs =
@@ -1133,6 +1226,15 @@ export function GmgTab({
                         );
                       })}
                     </div>
+                  )}
+                  {!alertShowAll && batteryAlertSummary.aVencer.length > 4 && (
+                    <button
+                      type="button"
+                      onClick={() => setAlertShowAll(true)}
+                      className="mt-2 w-full rounded-md border border-dashed border-amber-200 py-1.5 text-center text-[11px] font-medium text-amber-700 transition-colors hover:bg-amber-50/70 dark:border-amber-900/70 dark:text-amber-300 dark:hover:bg-amber-950/30"
+                    >
+                      Mostrar todos os {batteryAlertSummary.aVencer.length} sites a vencer
+                    </button>
                   )}
                 </div>
               </div>
@@ -1333,6 +1435,25 @@ export function GmgTab({
                   </button>
                 )}
               </div>
+
+              <button
+                type="button"
+                disabled={filteredWithIndex.length === 0}
+                onClick={() =>
+                  exportFullGmgExcel(
+                    filteredWithIndex,
+                    'gmgs-filtrados.xlsx',
+                    'GMGs'
+                  )
+                }
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium whitespace-nowrap text-emerald-700 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-emerald-900/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-900/50"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+                Exportar Excel
+                <span className="font-mono tabular-nums">
+                  ({filteredWithIndex.length})
+                </span>
+              </button>
             </div>
 
             <div className="overflow-x-auto">
@@ -1810,6 +1931,26 @@ export function GmgTab({
                   data limite de troca
                 </p>
               </div>
+              <button
+                type="button"
+                disabled={monthlyBatteryRows.length === 0}
+                onClick={() =>
+                  exportFullGmgExcel(
+                    monthlyBatteryRows,
+                    selectedBatteryMonth !== 'ALL'
+                      ? `baterias-partida-${selectedBatteryMonth}.xlsx`
+                      : 'baterias-partida-gmgs.xlsx',
+                    'Baterias Partida'
+                  )
+                }
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium whitespace-nowrap text-emerald-700 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-emerald-900/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-900/50"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+                Exportar Excel
+                <span className="font-mono tabular-nums">
+                  ({monthlyBatteryRows.length})
+                </span>
+              </button>
             </div>
 
             <div className="overflow-x-auto">

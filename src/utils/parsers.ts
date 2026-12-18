@@ -1058,3 +1058,55 @@ export function exportRowsToCsv(fileName: string, rows: Record<string, unknown>[
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
 }
+
+export interface ExcelExportSheet {
+  name: string;
+  rows: Record<string, unknown>[];
+}
+
+function sanitizeSheetName(raw: string, fallback: string): string {
+  const cleaned = (raw || fallback).replace(/[:\\/?*\[\]]/g, ' ').trim();
+  return (cleaned || fallback).slice(0, 31);
+}
+
+export function exportRowsToExcel(fileName: string, sheets: ExcelExportSheet[]): void {
+  const workbook = XLSX.utils.book_new();
+  const usedNames = new Set<string>();
+
+  sheets.forEach((sheetDef, idx) => {
+    const baseName = sanitizeSheetName(sheetDef.name, `Planilha ${idx + 1}`);
+    let sheetName = baseName;
+    let suffix = 2;
+    while (usedNames.has(sheetName)) {
+      const tag = ` (${suffix++})`;
+      sheetName = `${baseName.slice(0, 31 - tag.length)}${tag}`;
+    }
+    usedNames.add(sheetName);
+
+    const rows = sheetDef.rows.length > 0 ? sheetDef.rows : [{ Aviso: 'Sem registros' }];
+    const worksheet = XLSX.utils.json_to_sheet(rows);
+
+    const keys = Object.keys(rows[0] || {});
+    if (keys.length > 0) {
+      worksheet['!cols'] = keys.map((key) => {
+        let maxLen = key.length;
+        const sampleLimit = Math.min(rows.length, 300);
+        for (let i = 0; i < sampleLimit; i++) {
+          const val = rows[i][key];
+          if (val !== null && val !== undefined) {
+            const len = String(val).length;
+            if (len > maxLen) maxLen = len;
+          }
+        }
+        return { wch: Math.min(Math.max(maxLen + 2, 10), 48) };
+      });
+    }
+
+    XLSX.utils.book_append_sheet(workbook, worksheet, sheetName);
+  });
+
+  const normalizedFileName = fileName.toLowerCase().endsWith('.xlsx')
+    ? fileName
+    : `${fileName.replace(/\.csv$/i, '')}.xlsx`;
+  XLSX.writeFile(workbook, normalizedFileName);
+}
